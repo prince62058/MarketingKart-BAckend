@@ -28,6 +28,7 @@ const {
 } = require("../helpers/appNotificationHelper");
 const { syncLeadsForBusiness } = require("../services/leadSyncService");
 const whatsappBotService = require("../services/whatsappBotService");
+const whatsappAutomationService = require("../services/whatsappAutomationService");
 const whatsappAccountHealthService = require("../services/whatsappAccountHealthService");
 const whatsappConversionService = require("../services/whatsappConversionService");
 const whatsappFlowService = require("../services/whatsappFlowService");
@@ -777,15 +778,21 @@ exports.postWhatsAppWebhook = async (req, res) => {
               });
             }
 
-            // AI chatbot: FAQ first → OpenAI fallback (fire-and-forget; keep Meta ACK fast)
-            if ((conversation.isBotActive ?? true) && msgType === "TEXT" && textBody) {
-              void whatsappBotService.handleInbound({
-                conversation,
-                textBody,
-                phoneNumberId,
-                msgType,
-              });
-            }
+            // Keyword chatbots and autoresponders first; the AI chatbot (FAQ → OpenAI) only answers
+            // when none of them replied. Fire-and-forget to keep Meta's ACK fast; neither throws.
+            const aiMayAnswer = (conversation.isBotActive ?? true) && msgType === "TEXT" && textBody;
+            void whatsappAutomationService
+              .handleInbound({ userId: ownerUserId, conversation, msg, textBody, flowReply })
+              .then((auto) => {
+                if (auto?.replied || !aiMayAnswer) return null;
+                return whatsappBotService.handleInbound({
+                  conversation,
+                  textBody,
+                  phoneNumberId,
+                  msgType,
+                });
+              })
+              .catch((err) => console.error("[WA Webhook] automations failed:", err.message));
           }
         }
       }

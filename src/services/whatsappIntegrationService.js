@@ -260,7 +260,7 @@ async function removeMapping(userId, app, mappingId) {
 }
 
 /* ---------- Sending one template, billed like a campaign message ---------- */
-async function sendTemplate({ userId, template, to, variables, name }) {
+async function sendTemplate({ userId, template, to, variables, name, source: sentBy = "INTEGRATION", conversationId = null, businessId = null }) {
   const account = await Account.findOne({ userId, status: "CONNECTED" });
   if (!account?.phoneNumberId || !account?.accessToken) throw new IntegrationError(409, "WhatsApp number is not connected.");
   const category = billing.categoryOf(template);
@@ -277,6 +277,8 @@ async function sendTemplate({ userId, template, to, variables, name }) {
   let body = template.bodyText || template.name;
   for (const [k, v] of Object.entries(variables || {})) body = body.split(`{{${k}}}`).join(v);
   await Message.create({
+    ...(conversationId ? { conversationId } : {}),
+    ...(businessId ? { businessId } : {}),
     to,
     contactName: name || "",
     phoneNumberId: account.phoneNumberId,
@@ -284,7 +286,7 @@ async function sendTemplate({ userId, template, to, variables, name }) {
     type: "TEMPLATE",
     textBody: body.slice(0, 1000),
     templateName: template.name,
-    source: "INTEGRATION",
+    source: sentBy,
     metaMessageId: meta?.messages?.[0]?.id || null,
     status: "SENT",
     sentAt: new Date(),

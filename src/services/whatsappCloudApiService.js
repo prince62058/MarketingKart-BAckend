@@ -196,6 +196,32 @@ const sendMediaMessage = async (to, mediaType, mediaUrl, caption, credentials, f
 };
 
 /**
+ * Send any session message body (location, contacts, ...) through the same guard as the others.
+ * `type` is the Cloud API message type and `content` its object, e.g. ("location", { latitude, longitude }).
+ */
+const sendMessagePayload = async (to, type, content, credentials) => {
+  await require('./whatsappSendGuard').assertCanSend(await assertUniquePhone(credentials?.phoneNumberId));
+  const { accessToken, phoneNumberId } = credentials || {};
+  if (!accessToken || !phoneNumberId) {
+    throw new Error("Missing WhatsApp credentials (accessToken, phoneNumberId)");
+  }
+  const payload = { messaging_product: "whatsapp", recipient_type: "individual", to, type, [type]: content };
+  try {
+    const response = await axios.post(`${BASE_URL}/${phoneNumberId}/messages`, payload, {
+      headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+      timeout: 15000,
+    });
+    return response.data;
+  } catch (error) {
+    const metaError = error?.response?.data?.error;
+    const structured = new Error(metaError?.message || error.message || "Meta API error");
+    structured.code = metaError?.code || error?.code || "UNKNOWN";
+    structured.response = error.response;
+    throw structured;
+  }
+};
+
+/**
  * Fetch all message templates from Meta WABA.
  * Used for syncing approved/rejected status into local DB.
  * @param {Object} credentials - { accessToken, wabaId }
@@ -451,6 +477,7 @@ module.exports = {
   sendTextMessage,
   sendInteractiveMessage,
   sendMediaMessage,
+  sendMessagePayload,
   syncTemplatesFromMeta,
   uploadTemplateToMeta,
   uploadTemplateHeaderSample,
