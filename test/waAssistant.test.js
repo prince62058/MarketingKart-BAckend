@@ -243,3 +243,30 @@ test("HTTP: the assistant answers its owner; knowledge cards add facts and new F
   const nothing = await h.call("POST", "/api/whatsapp/chat/bot-config/knowledge/append", { token, body: {} });
   assert.equal(nothing.status, 400);
 });
+
+test("propose_campaign: an approved template to the subscribed contacts of the owner's groups, with the cost, and nothing sent", { skip }, async () => {
+  const a = await shop("Campaign Shop");
+  const b = await shop("Someone Else");
+  const ctx = { userId: a.owner._id };
+  const campaignsBefore = await m.Campaign.countDocuments();
+  const at = new Date(Date.now() + 2 * 3600000).toISOString();
+  const { card, result } = await tools.run("propose_campaign", { name: "Weekend blast", templateId: String(a.approved._id), groupIds: [String(a.group._id), String(b.group._id)], variables: { 1: "name" }, sendAt: at }, ctx);
+  assert.equal(card.kind, "launch_campaign");
+  assert.equal(card.preview.contacts, 1, "only subscribed contacts of the owner's own group");
+  assert.deepEqual(card.preview.groups, ["Jaipur customers"]);
+  assert.deepEqual(card.payload, { name: "Weekend blast", templateId: String(a.approved._id), groups: [String(a.group._id)], variableMapping: { 1: "name" }, scheduledAt: at });
+  assert.deepEqual(card.preview.fill, [{ variable: "1", from: "contact", value: "name" }]);
+  assert.equal(typeof result.costRupees, "number");
+  assert.equal(typeof result.affordable, "boolean");
+  assert.equal(await m.Campaign.countDocuments(), campaignsBefore, "nothing is launched");
+
+  const run = (input) => tools.run("propose_campaign", { name: "x", templateId: String(a.approved._id), groupIds: [String(a.group._id)], variables: { 1: "name" }, ...input }, ctx);
+  const rejected = await m.Template.findOne({ createdBy: a.owner._id, status: "REJECTED" });
+  await assert.rejects(run({ templateId: String(rejected._id) }), /only APPROVED/);
+  await assert.rejects(run({ templateId: String(b.approved._id) }), /No template with that id/);
+  await assert.rejects(run({ variables: {} }), /fills \{\{1\}\}/);
+  await assert.rejects(run({ groupIds: [String(b.group._id)] }), /contact groups/);
+  await assert.rejects(run({ sendAt: new Date(Date.now() - 60000).toISOString() }), /5 minutes/);
+  const media = await m.Template.create({ name: `media_${Date.now()}`, language: "en", category: "MARKETING", bodyText: "Look!", headerType: "IMAGE", status: "APPROVED", createdBy: a.owner._id, wabaId: a.account.wabaId });
+  await assert.rejects(run({ templateId: String(media._id), variables: {} }), /launch it from Campaigns/);
+});

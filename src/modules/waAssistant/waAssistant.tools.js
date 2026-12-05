@@ -15,6 +15,7 @@ const Message = require("../../models/whatsappMessageModel");
 const Subscription = require("../../models/whatsappSubscriptionModel");
 const BotConfig = require("../../models/whatsappChatbotConfigModel");
 const campaigns = require("../../services/whatsappCampaignService");
+const billing = require("../../services/whatsappBillingService");
 const chatbotAccess = require("../../services/whatsappChatbotAccess");
 
 class ToolError extends Error {}
@@ -129,6 +130,27 @@ const TOOLS = [
         },
       },
       required: ["name", "category", "language", "body"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "propose_campaign",
+    description:
+      "Prepare a WhatsApp campaign for the owner to launch: an APPROVED template sent to the subscribed contacts of one or more contact groups, now or at a set time. It is NOT launched: the owner sees a card with the number of contacts and the cost and taps Launch. Check templates and groups with the list tools first.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Campaign name, e.g. Diwali offer - Jaipur." },
+        templateId: { type: "string", description: "id of an APPROVED template from list_templates." },
+        groupIds: { type: "array", items: { type: "string" }, description: "Contact group ids from list_audiences." },
+        variables: {
+          type: "object",
+          description: "What fills each template variable, keyed by its number: \"name\" (the contact's name), \"phone\", a custom field key from list_audiences, or fixed text such as \"20%\".",
+          additionalProperties: { type: "string" },
+        },
+        sendAt: { type: "string", description: "When to send, as an ISO date-time with +05:30 (e.g. 2026-12-06T18:00:00+05:30). Leave out to send now." },
+      },
+      required: ["name", "templateId", "groupIds"],
       additionalProperties: false,
     },
   },
@@ -436,6 +458,85 @@ function proposeTemplate(ctx, input = {}) {
   return { card, result: "Shown to the owner as a card. Nothing is submitted until they tap Submit; Meta then reviews it (usually minutes, up to 24 hours)." };
 }
 
+async function proposeCampaign({ userId }, input = {}) {
+  const name = clip(input.name, 80);
+  if (!name) throw new ToolError("Give the campaign a name.");
+  const templateId = String(input.templateId || "");
+  if (!mongoose.Types.ObjectId.isValid(templateId)) throw new ToolError("Use a template id from list_templates.");
+  const account = await connectedAccount(userId);
+  if (!account) throw new ToolError("No WhatsApp number is connected, so nothing can be sent. The owner connects it under WhatsApp > Setup.");
+  const template = await Template.findOne({ _id: templateId, createdBy: userId, disable: false, ...(account.wabaId ? { wabaId: String(account.wabaId) } : {}) }).lean();
+  if (!template) throw new ToolError("No template with that id on this account.");
+  if (template.status !== "APPROVED") throw new ToolError(`"${template.name}" is ${template.status}; only APPROVED templates can be sent.`);
+  const special = (template.buttons || []).some((b) => b.type === "COPY_CODE" || b.type === "FLOW" || b.type === "CATALOG")
+    || ["FLOW", "CATALOG", "CALL_PERMISSION", "OTP"].includes(template.templateType)
+    || ["IMAGE", "VIDEO", "DOCUMENT", "LOCATION", "CAROUSEL"].includes(template.headerType)
+    || (template.components || []).some((c) => String(c.type).toLowerCase() === "limited_time_offer");
+  if (special) throw new ToolError(`"${template.name}" needs extra details (media, an offer code, a form or a catalogue). Ask the owner to launch it from Campaigns.`);
+
+  const vars = [...new Set(`${template.headerType === "TEXT" ? template.headerText || "" : ""} ${template.bodyText || ""}`.match(/\{\{\s*([^}\s]+)\s*\}\}/g) || [])].map((v) => v.replace(/[{}\s]/g, ""));
+  const fields = await Field.find({ userId }).select("key name").lean();
+  const fieldKeys = new Set(["name", "phone", ...fields.map((f) => f.key)]);
+  const given = input.variables && typeof input.variables === "object" ? input.variables : {};
+  const variableMapping = {};
+  const fill = [];
+  for (const v of vars) {
+    const raw = clip(given[v], 60);
+    if (!raw) throw new ToolError(`Say what fills {{${v}}} (for example "name", or fixed text).`);
+    variableMapping[v] = raw;
+    fill.push({ variable: v, from: fieldKeys.has(raw) ? "contact" : "text", value: raw });
+  }
+
+  const ids = [...new Set((Array.isArray(input.groupIds) ? input.groupIds : []).map(String))].filter((id) => mongoose.Types.ObjectId.isValid(id));
+  const groups = ids.length ? await Group.find({ _id: { $in: ids }, userId }).select("name").lean() : [];
+  if (!groups.length) throw new ToolError("Choose at least one of the owner's contact groups (list_audiences).");
+  const contacts = await Contact.countDocuments({ userId, groups: { $in: groups.map((g) => g._id) }, subscribed: { $ne: false } });
+  if (!contacts) throw new ToolError("Those groups have no subscribed contacts.");
+
+  let sendAt = null;
+  if (input.sendAt) {
+    const at = new Date(input.sendAt);
+    if (Number.isNaN(at.getTime())) throw new ToolError("sendAt is not a valid date and time.");
+    if (at.getTime() < Date.now() + 5 * 60000) throw new ToolError("sendAt must be at least 5 minutes from now; leave it out to send now.");
+    if (at.getTime() > Date.now() + 30 * 86400000) throw new ToolError("Schedule within the next 30 days.");
+    sendAt = at.toISOString();
+  }
+
+  const quote = await billing.quote({ userId, category: billing.categoryOf(template), count: contacts });
+  const costRupees = Math.round((quote.walletPaise || 0)) / 100;
+  const balanceRupees = Math.round((quote.balancePaise || 0)) / 100;
+  const when = sendAt ? new Date(sendAt).toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "numeric", minute: "2-digit" }) : "now";
+  const card = {
+    kind: "launch_campaign",
+    title: `Launch campaign: ${name}`,
+    summary: `${contacts.toLocaleString("en-IN")} contact${contacts === 1 ? "" : "s"} · ${quote.customerManaged ? "billed by Meta to you" : `₹${costRupees.toLocaleString("en-IN", { minimumFractionDigits: costRupees % 1 ? 2 : 0, maximumFractionDigits: 2 })} from wallet`} · ${when === "now" ? "sends now" : `sends ${when}`}`,
+    preview: {
+      template: template.name,
+      category: template.category,
+      body: template.bodyText,
+      fill,
+      groups: groups.map((g) => g.name),
+      contacts,
+      sendAt,
+      cost: { rupees: costRupees, coveredByPlan: quote.covered || 0, walletBalance: balanceRupees, affordable: quote.affordable !== false, customerManaged: Boolean(quote.customerManaged) },
+    },
+    payload: { name, templateId, groups: groups.map((g) => String(g._id)), variableMapping, scheduledAt: sendAt || undefined },
+  };
+  const result = {
+    shownToOwner: true,
+    contacts,
+    costRupees,
+    coveredByPlan: quote.covered || 0,
+    walletBalanceRupees: balanceRupees,
+    affordable: quote.affordable !== false,
+    note: quote.affordable === false
+      ? "The wallet does not have enough for this; the owner must recharge before launching."
+      : "Nothing is sent until the owner taps Launch on the card.",
+  };
+  if (contacts > 50000) result.note += " Only the first 50,000 contacts are sent per campaign.";
+  return { card, result };
+}
+
 function proposeAgentKnowledge(ctx, input = {}) {
   const text = String(input.text || "").trim().slice(0, 4000);
   const faqs = (Array.isArray(input.faqs) ? input.faqs : [])
@@ -465,6 +566,7 @@ const READ = {
 };
 const PROPOSE = {
   propose_template: proposeTemplate,
+  propose_campaign: proposeCampaign,
   propose_agent_knowledge: proposeAgentKnowledge,
 };
 
@@ -474,7 +576,7 @@ const PROPOSE = {
  */
 async function run(name, input, ctx) {
   if (READ[name]) return { result: await READ[name](ctx, input || {}) };
-  if (PROPOSE[name]) return PROPOSE[name](ctx, input || {});
+  if (PROPOSE[name]) return await PROPOSE[name](ctx, input || {});
   throw new ToolError(`There is no tool called ${name}.`);
 }
 
