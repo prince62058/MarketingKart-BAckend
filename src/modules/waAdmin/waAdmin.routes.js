@@ -45,6 +45,9 @@ router.get(`${base}/api`, admin, handle((req) => service.apiUsage(req.query)));
 router.get(`${base}/panel`, admin, handle(() => service.panelSettings()));
 router.put(`${base}/panel`, admin, handle((req) => service.savePanelSettings(who(req), req.body)));
 router.get(`${base}/audit`, admin, handle((req) => service.audit(req.query)));
+// Claude: is the server key working, the budget, and what each feature and customer spent.
+router.get(`${base}/ai/status`, admin, handle(() => require("../../services/ai/aiGateway").status()));
+router.get(`${base}/ai/usage`, admin, handle((req) => require("./aiUsage.service").usage(req.query)));
 
 // The signed-in customer's own view: features, suspension, announcement and menu.
 router.get("/whatsapp/panel-config", asyncHandler(authUser), handle((req) => controls.panelConfig(req.user._id)));

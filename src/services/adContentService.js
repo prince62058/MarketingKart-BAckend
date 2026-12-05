@@ -1,4 +1,4 @@
-const OpenAI = require("openai");
+const ai = require("./ai/aiGateway");
 const logger = require("../utils/logger");
 
 // What Meta shows comfortably: the headline is cut near 40 characters and the first ~125 characters of the
@@ -29,13 +29,6 @@ const OBJECTIVES = {
   engagement: { goal: "people like, comment and message", action: "Say hello", short: "Say hello" },
 };
 const GENERIC_OBJECTIVE = { goal: "people get in touch with the business", action: "Contact us", short: "Contact us" };
-
-let client = null;
-function openai() {
-  if (!process.env.OPENAI_API_KEY) return null;
-  client = client || new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  return client;
-}
 
 function httpError(status, message) {
   const error = new Error(message);
@@ -158,7 +151,7 @@ function promptFor({ business, objective, language, tone, hint, imageUrl }) {
 /**
  * Ad text for the Create Ad screen: { content: {campaignName, headline, primaryText, caption}, source }.
  * `source` is "ai", or "template" when the AI service is not set up or did not give a usable answer.
- * `api` lets a test pass a stand-in for the OpenAI client.
+ * The text comes from Claude through the AI gateway. `api` lets a test pass a stand-in OpenAI-style client.
  */
 async function generate({ userId, business, adType, tone, hint, imageUrl }, { api } = {}) {
   throttle(userId);
@@ -168,25 +161,25 @@ async function generate({ userId, business, adType, tone, hint, imageUrl }, { ap
   const photo = safeImageUrl(imageUrl);
   const facts = { business, objective, language: lang, tone, hint: clean(hint, 300), imageUrl: photo };
 
-  const provider = api || openai();
-  if (!provider) return { content: template(facts), source: "template" };
+  if (!api && !ai.available()) return { content: template(facts), source: "template" };
 
   try {
     const prompt = promptFor(facts);
-    const response = await provider.chat.completions.create(
+    // Claude through the AI gateway (it can read the product photo); OpenAI is only its fallback.
+    const out = await ai.complete(
       {
-        model: "gpt-4o-mini",
-        temperature: photo ? 0.4 : 0.9,
-        max_tokens: photo ? 700 : 500,
-        response_format: { type: "json_object" },
-        messages: [
-          { role: "system", content: prompt.system },
-          { role: "user", content: prompt.user },
-        ],
+        feature: photo ? "ad_media" : "ad_copy",
+        userId,
+        system: prompt.system,
+        messages: [{ role: "user", content: prompt.user }],
+        maxTokens: photo ? 700 : 500,
+        json: true,
+        timeoutMs: photo ? 45000 : 30000,
+        legacy: { model: "gpt-4o-mini", temperature: photo ? 0.4 : 0.9, timeout: photo ? 30000 : 20000 },
       },
-      { timeout: photo ? 30000 : 20000 },
+      api ? { openai: api } : {},
     );
-    const content = tidy(JSON.parse(response.choices?.[0]?.message?.content || "{}"));
+    const content = tidy(out.json || {});
     if (!complete(content)) return { content: template(facts), source: "template" };
     return { content, source: "ai" };
   } catch (error) {

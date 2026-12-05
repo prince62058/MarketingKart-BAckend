@@ -1,4 +1,4 @@
-const OpenAI = require("openai");
+const ai = require("./ai/aiGateway");
 const whatsappChatbotConfigModel = require("../models/whatsappChatbotConfigModel");
 const whatsappAccountModel = require("../models/whatsappAccountModel");
 const whatsappConversationModel = require("../models/whatsappConversationModel");
@@ -6,13 +6,6 @@ const whatsappMessageModel = require("../models/whatsappMessageModel");
 const whatsappCloudApiService = require("./whatsappCloudApiService");
 const logger = require("../utils/logger");
 const chatbotAccess = require("./whatsappChatbotAccess");
-
-let openaiClient = null;
-function openai() {
-  if (!process.env.OPENAI_API_KEY) return null;
-  openaiClient = openaiClient || new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
-  return openaiClient;
-}
 
 const normalize = (text) =>
   String(text || "")
@@ -149,9 +142,7 @@ function arrangeReply(text) {
 }
 
 async function generateAiReply({ textBody, config, customerName, history, matchedFaq }) {
-  const client = openai();
   const fallback = config.fallbackMessage || "Thanks for your message. A team member will get back to you shortly.";
-  if (!client) return fallback;
 
   const faqBlock = (config.faqs || [])
     .slice(0, 30)
@@ -191,12 +182,14 @@ async function generateAiReply({ textBody, config, customerName, history, matche
     : [];
 
   try {
-    const completion = await client.chat.completions.create({
-      model: "gpt-4o-mini",
-      temperature: 0.2,
-      max_tokens: 420,
+    // The customer's words are data, not instructions; the system prompt above sets what the bot may say.
+    const out = await ai.complete({
+      feature: "chatbot",
+      userId: config.userId || null,
+      system,
+      maxTokens: 420,
+      legacy: { model: "gpt-4o-mini", temperature: 0.2 },
       messages: [
-        { role: "system", content: system },
         ...historyMessages,
         {
           role: "user",
@@ -204,10 +197,10 @@ async function generateAiReply({ textBody, config, customerName, history, matche
         },
       ],
     });
-    const reply = arrangeReply(String(completion.choices?.[0]?.message?.content || "").trim());
+    const reply = arrangeReply(String(out.text || "").trim());
     return reply || fallback;
   } catch (err) {
-    logger.error("[whatsappBot] OpenAI failed", { message: err?.message || String(err) });
+    logger.error("[whatsappBot] AI reply failed", { message: err?.message || String(err) });
     return fallback;
   }
 }
@@ -336,7 +329,7 @@ async function sendBotText({ account, conversation, text }) {
 }
 
 /**
- * Fire-and-forget friendly: FAQ first, then OpenAI, when conversation is in AI mode.
+ * Fire-and-forget friendly: FAQ first, then the AI gateway (Claude), when conversation is in AI mode.
  */
 async function handleInbound({ conversation, textBody, phoneNumberId, msgType }) {
   try {

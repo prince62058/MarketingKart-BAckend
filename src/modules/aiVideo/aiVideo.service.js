@@ -355,7 +355,7 @@ function throttleScripts(userId) {
 
 async function writeScript(userId, input) {
   throttleScripts(userId);
-  const { script, source } = await scriptWriter.write(input);
+  const { script, source } = await scriptWriter.write({ ...input, userId });
   return { script, duration: logic.estimateDuration(script), source };
 }
 
@@ -439,7 +439,7 @@ async function createProject(userId, businessId, input, voiceFile = null) {
   }
   const ownVoice = Boolean(voiceFile) && !clonedVoiceId;
   let script = String(input.script || "").trim();
-  if (!script && !ownVoice) script = (await scriptWriter.write(input)).script;
+  if (!script && !ownVoice) script = (await scriptWriter.write({ ...input, userId })).script;
   if (script.length > config.maxScriptChars) {
     throw httpError(400, `Keep the script under ${config.maxScriptChars} characters so the video stays short.`);
   }

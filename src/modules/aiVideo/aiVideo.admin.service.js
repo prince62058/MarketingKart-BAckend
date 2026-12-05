@@ -108,7 +108,7 @@ async function health() {
   return {
     provider,
     presenters,
-    config: { scriptWriter: Boolean(process.env.OPENAI_API_KEY), storage, payments },
+    config: { scriptWriter: require("../../services/ai/aiGateway").available(), storage, payments },
   };
 }
 
