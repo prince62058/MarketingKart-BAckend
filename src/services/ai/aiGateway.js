@@ -12,9 +12,13 @@
 // Models: AI_MODEL sets the default for every feature (default claude-opus-5-5) and
 // AI_MODEL_<FEATURE> overrides one feature, e.g. AI_MODEL_CHATBOT=claude-haiku-5-5.
 // AI_PROVIDER=openai keeps everything on OpenAI; AI_PROVIDER=off turns AI off.
+//
+// The super admin's live controls (aiSettings) come first: AI on or off, each feature on or off with
+// its own model, the two budgets, and customers whose AI is turned off. Empty values use the above.
 const AnthropicSdk = require("@anthropic-ai/sdk");
 const OpenAI = require("openai");
 const AiUsage = require("../../models/aiUsageModel");
+const aiSettings = require("./aiSettings");
 const logger = require("../../utils/logger");
 
 const Anthropic = AnthropicSdk.default || AnthropicSdk;
@@ -43,6 +47,8 @@ const FEATURES = {
   wa_assistant: { effort: "medium", headroom: 6000 },
 };
 const DEFAULT_MODEL = "claude-opus-5-5";
+// A dry run (e.g. chatbot_test) follows its live feature's switch and model.
+const baseFeature = (feature) => String(feature).replace(/_test$/, "");
 // Models that accept the server-side refusal fallback ("default" picks the rescue model by category).
 const FALLBACK_CAPABLE = new Set(["claude-opus-5-5", "claude-sonnet-5-5", "claude-opus-5"]);
 
@@ -62,7 +68,20 @@ function providerMode() {
   return "auto";
 }
 
-function modelFor(feature) {
+const CLAUDE_MODELS = () => Object.keys(PRICES).filter((m) => m.startsWith("claude-"));
+
+/** Where a feature's model comes from: the super admin's choice, the server environment, or the default. */
+function modelSource(feature, settings) {
+  const chosen = settings && settings.features && settings.features[baseFeature(feature)];
+  if (chosen && chosen.model && CLAUDE_MODELS().includes(chosen.model)) return "admin";
+  const key = `AI_MODEL_${String(feature).toUpperCase()}`;
+  if (process.env[key] || process.env[`AI_MODEL_${baseFeature(feature).toUpperCase()}`] || process.env.AI_MODEL) return "env";
+  return "default";
+}
+
+function modelFor(feature, settings) {
+  const chosen = settings && settings.features && settings.features[baseFeature(feature)];
+  if (chosen && chosen.model && CLAUDE_MODELS().includes(chosen.model)) return chosen.model;
   const key = `AI_MODEL_${String(feature).toUpperCase()}`;
   // A dry run (e.g. chatbot_test) uses the same model as the live feature unless it has its own setting.
   if (!process.env[key] && /_test$/.test(String(feature))) return modelFor(String(feature).replace(/_test$/, ""));
@@ -115,12 +134,15 @@ async function monthSpend() {
   return monthCache.usd;
 }
 
+const monthlyBudget = (settings) => (settings && settings.monthlyBudgetUsd != null ? settings.monthlyBudgetUsd : num(process.env.AI_MONTHLY_BUDGET_USD, 150));
+const userDailyBudget = (settings) => (settings && settings.userDailyBudgetUsd != null ? settings.userDailyBudgetUsd : num(process.env.AI_USER_DAILY_BUDGET_USD, 2));
+
 /** Why Claude may not be used for this request right now, or null. */
-async function budgetBlock(userId) {
-  const monthly = num(process.env.AI_MONTHLY_BUDGET_USD, 150);
+async function budgetBlock(userId, settings) {
+  const monthly = monthlyBudget(settings);
   if ((await monthSpend()) >= monthly) return "The monthly AI budget is used up";
   if (userId) {
-    const daily = num(process.env.AI_USER_DAILY_BUDGET_USD, 2);
+    const daily = userDailyBudget(settings);
     const today = await claudeSpend({ userId, createdAt: { $gte: dayStart() } });
     if (today >= daily) return "Today's AI limit for this account is used up";
   }
@@ -281,6 +303,17 @@ async function complete(req, clients = {}) {
   if (!req || !req.feature || !req.system) throw new AiError(400, "AI request is missing feature or system", "bad_request");
   const mode = providerMode();
   if (mode === "off") throw new AiError(503, "AI is turned off on this server", "off");
+  // The super admin's switches. A problem reading them never stops AI: the server settings apply then.
+  const settings = await aiSettings.current().catch((error) => {
+    logger.error(`[AI] could not read the AI controls: ${error.message}`);
+    return null;
+  });
+  if (settings) {
+    if (settings.enabled === false) throw new AiError(503, "AI is turned off right now. Please try again later.", "off");
+    const feature = settings.features[baseFeature(req.feature)];
+    if (feature && feature.enabled === false) throw new AiError(503, "This AI feature is turned off right now. Please try again later.", "feature_off");
+    if (req.userId && settings.blockedUsers.includes(String(req.userId))) throw new AiError(403, "AI features are turned off for this account. Please contact support.", "user_off");
+  }
 
   const injectedOpenAI = clients.openai || null;
   const claudeClient = mode === "openai" || (injectedOpenAI && !clients.anthropic) ? null : clients.anthropic || anthropic();
@@ -289,11 +322,11 @@ async function complete(req, clients = {}) {
   let claudeProblem = null;
 
   if (claudeClient) {
-    const blocked = await budgetBlock(userId).catch(() => null);
+    const blocked = await budgetBlock(userId, settings).catch(() => null);
     if (blocked) {
       claudeProblem = new AiError(429, blocked, "budget");
     } else {
-      const model = modelFor(req.feature);
+      const model = modelFor(req.feature, settings);
       try {
         const out = await viaClaude(claudeClient, req, model);
         const costUsd = priceOf(out.model, out.usage);
@@ -328,9 +361,10 @@ async function complete(req, clients = {}) {
 /** For the super admin: is a Claude key set, and does it work? Makes one free models call. */
 async function status(clients = {}) {
   const client = clients.anthropic || anthropic();
+  const settings = await aiSettings.current().catch(() => null);
   const defaultModel = modelFor("default");
-  const features = Object.fromEntries(Object.keys(FEATURES).map((f) => [f, modelFor(f)]));
-  const monthly = num(process.env.AI_MONTHLY_BUDGET_USD, 150);
+  const features = Object.fromEntries(Object.keys(FEATURES).map((f) => [f, modelFor(f, settings)]));
+  const monthly = monthlyBudget(settings);
   const spent = await monthSpend().catch(() => 0);
   const base = {
     provider: providerMode() === "openai" ? "openai" : client ? "anthropic" : process.env.OPENAI_API_KEY ? "openai" : "none",
@@ -338,7 +372,10 @@ async function status(clients = {}) {
     openaiFallback: Boolean(process.env.OPENAI_API_KEY),
     defaultModel,
     features,
-    budget: { monthlyUsd: monthly, spentThisMonthUsd: Math.round(spent * 100) / 100, userDailyUsd: num(process.env.AI_USER_DAILY_BUDGET_USD, 2) },
+    budget: { monthlyUsd: monthly, spentThisMonthUsd: Math.round(spent * 100) / 100, userDailyUsd: userDailyBudget(settings) },
+    aiEnabled: !settings || settings.enabled !== false,
+    featuresOff: settings ? Object.keys(settings.features).filter((f) => settings.features[f].enabled === false) : [],
+    customersOff: settings ? settings.blockedUsers.length : 0,
   };
   if (!client) return { ...base, check: { ok: false, error: "ANTHROPIC_API_KEY is not set on the server" } };
   try {
@@ -362,6 +399,7 @@ function resetForTests() {
   anthropicClient = null;
   openaiClient = null;
   monthCache = { at: 0, month: 0, usd: 0 };
+  aiSettings.resetForTests();
 }
 
-module.exports = { complete, status, available, modelFor, priceOf, parseJsonLoose, toClaudeMessages, AiError, PRICES, FEATURES, resetForTests };
+module.exports = { complete, status, available, modelFor, modelSource, monthlyBudget, userDailyBudget, CLAUDE_MODELS, priceOf, parseJsonLoose, toClaudeMessages, AiError, PRICES, FEATURES, resetForTests };

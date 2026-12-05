@@ -2,6 +2,7 @@
 // AI gateway writes for every Claude (and fallback OpenAI) request.
 const AiUsage = require("../../models/aiUsageModel");
 const User = require("../../models/userModel");
+const aiSettings = require("../../services/ai/aiSettings");
 
 const DAY = 24 * 60 * 60 * 1000;
 const round = (n, d = 4) => Math.round((Number(n) || 0) * 10 ** d) / 10 ** d;
@@ -35,6 +36,7 @@ async function usage(query = {}) {
       { $limit: 10 },
     ]),
   ]);
+  const off = new Set((await aiSettings.current().catch(() => ({ blockedUsers: [] }))).blockedUsers);
   const people = new Map(
     (await User.find({ _id: { $in: top.map((t) => t._id) } }).select("name mobile email").lean()).map((u) => [String(u._id), u])
   );
@@ -48,7 +50,7 @@ async function usage(query = {}) {
     perDay: perDay.map((r) => ({ day: r._id, ...tidy(r) })),
     topCustomers: top.map((r) => {
       const u = people.get(String(r._id));
-      return { userId: String(r._id), name: u?.name || null, mobile: u?.mobile ?? null, email: u?.email || null, ...tidy(r) };
+      return { userId: String(r._id), name: u?.name || null, mobile: u?.mobile ?? null, email: u?.email || null, aiEnabled: !off.has(String(r._id)), ...tidy(r) };
     }),
   };
 }

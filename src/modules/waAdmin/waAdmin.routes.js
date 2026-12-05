@@ -48,6 +48,10 @@ router.get(`${base}/audit`, admin, handle((req) => service.audit(req.query)));
 // Claude: is the server key working, the budget, and what each feature and customer spent.
 router.get(`${base}/ai/status`, admin, handle(() => require("../../services/ai/aiGateway").status()));
 router.get(`${base}/ai/usage`, admin, handle((req) => require("./aiUsage.service").usage(req.query)));
+// The live controls: AI on or off, each feature's switch and model, budgets, customers with AI off.
+router.get(`${base}/ai/settings`, admin, handle(() => require("./aiControls.service").settings()));
+router.put(`${base}/ai/settings`, admin, handle((req) => require("./aiControls.service").saveSettings(who(req), req.body)));
+router.put(`${base}/ai/customers/:userId`, admin, handle((req) => require("./aiControls.service").setCustomer(who(req), req.params.userId, req.body)));
 
 // The signed-in customer's own view: features, suspension, announcement and menu.
 router.get("/whatsapp/panel-config", asyncHandler(authUser), handle((req) => controls.panelConfig(req.user._id)));
