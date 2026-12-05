@@ -158,6 +158,39 @@ exports.importWebsite = async (req, res) => {
   return res.status(200).json({ success: true, message: `Read ${text.length.toLocaleString("en-IN")} characters from ${page.title || page.url}.`, data: { ...toPublic(config), access } });
 };
 
+/**
+ * POST /bot-config/knowledge/append { text?, faqs?: [{ question, answer }] }: adds facts and FAQs to the
+ * agent's knowledge (the AI Assistant's "Add to your AI chatbot" card). FAQs already there are skipped.
+ */
+exports.appendKnowledge = async (req, res) => {
+  const body = req.body || {};
+  const text = typeof body.text === "string" ? body.text.trim().slice(0, 4000) : "";
+  const faqs = sanitizeFaqs(Array.isArray(body.faqs) ? body.faqs.slice(0, 10) : []);
+  if (!text && !faqs.length) return res.status(400).json({ success: false, message: "Nothing to add." });
+  const config = await configFor(req.user._id);
+  if (text) {
+    const next = [String(config.knowledge || "").trim(), text].filter(Boolean).join("\n\n");
+    if (next.length > 20000) {
+      return res.status(400).json({ success: false, message: "The knowledge base would pass 20,000 characters. Shorten it under AI Agent first." });
+    }
+    config.knowledge = next;
+  }
+  const key = (q) => String(q || "").trim().toLowerCase();
+  const have = new Set((config.faqs || []).map((f) => key(f.question)));
+  const fresh = faqs.filter((f) => !have.has(key(f.question)));
+  if ((config.faqs || []).length + fresh.length > 50) {
+    return res.status(400).json({ success: false, message: "The agent can keep up to 50 FAQs. Remove some under AI Agent first." });
+  }
+  config.faqs = [...(config.faqs || []), ...fresh];
+  await config.save();
+  const access = await chatbotAccess.presentAccess(await chatbotAccess.findActive(req.user._id));
+  return res.status(200).json({
+    success: true,
+    message: [text ? "Facts added" : "", fresh.length ? `${fresh.length} FAQ${fresh.length === 1 ? "" : "s"} added` : ""].filter(Boolean).join(", ") || "Already there",
+    data: { ...toPublic(config), access },
+  });
+};
+
 /** DELETE /bot-config/knowledge/website/:sourceId */
 exports.removeWebsite = async (req, res) => {
   const config = await whatsappChatbotConfigModel.findOne({ userId: req.user._id });

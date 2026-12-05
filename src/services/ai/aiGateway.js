@@ -40,6 +40,7 @@ const FEATURES = {
   developer_chat: { effort: "low", headroom: 2000 },
   ads_agent: { effort: "medium", headroom: 8000 },
   ads_review: { effort: "low", headroom: 3000 },
+  wa_assistant: { effort: "medium", headroom: 6000 },
 };
 const DEFAULT_MODEL = "claude-opus-5-5";
 // Models that accept the server-side refusal fallback ("default" picks the rescue model by category).
@@ -185,9 +186,15 @@ async function viaClaude(client, req, model) {
     // Opus 5.5 always thinks; give it room for that on top of the visible answer.
     max_tokens: Math.min(16000, (req.maxTokens || 800) + feature.headroom),
     system: [{ type: "text", text: system, cache_control: { type: "ephemeral" } }],
-    messages: toClaudeMessages(req.messages),
+    // A tool-using caller keeps its own Claude-shaped turns (tool_use / tool_result blocks, and the
+    // thinking blocks that came with them), passed back unchanged.
+    messages: req.claudeMessages || toClaudeMessages(req.messages),
     output_config: outputConfig,
   };
+  if (Array.isArray(req.tools) && req.tools.length) {
+    params.tools = req.tools;
+    if (req.toolChoice) params.tool_choice = req.toolChoice;
+  }
   if (!params.messages.length) throw new AiError(400, "Nothing to send to the AI", "empty");
 
   let response;
@@ -215,7 +222,15 @@ async function viaClaude(client, req, model) {
     throw err;
   }
   const text = textOf(response);
-  return { text, json: req.json ? parseJsonLoose(text) : null, usage, model: servedBy, truncated: response.stop_reason === "max_tokens" };
+  return {
+    text,
+    json: req.json ? parseJsonLoose(text) : null,
+    usage,
+    model: servedBy,
+    truncated: response.stop_reason === "max_tokens",
+    content: response.content || [],
+    stopReason: response.stop_reason,
+  };
 }
 
 async function viaOpenAI(client, req) {
@@ -252,7 +267,10 @@ async function record(row) {
  * complete(request, clients?) -> { text, json, provider, model, usage, costUsd }
  *
  * request: { feature, userId?, system, messages, maxTokens?, json?: true | JSONSchema,
- *            effort?, timeoutMs?, legacy?: { model, temperature, timeout } }
+ *            effort?, timeoutMs?, legacy?: { model, temperature, timeout },
+ *            tools?, toolChoice?, claudeMessages? }
+ * A request with tools runs on Claude only (no OpenAI fallback) and its result also carries
+ * content (Claude's blocks) and stopReason.
  * clients: { anthropic?, openai? } stand-ins for tests; an injected openai client alone means
  *          the request goes to that client.
  *
@@ -290,7 +308,7 @@ async function complete(req, clients = {}) {
     }
   }
 
-  if (openaiClientNow) {
+  if (openaiClientNow && !(Array.isArray(req.tools) && req.tools.length)) {
     try {
       const out = await viaOpenAI(openaiClientNow, req);
       const costUsd = priceOf(out.model, out.usage);
@@ -303,6 +321,7 @@ async function complete(req, clients = {}) {
   }
 
   if (claudeProblem) throw claudeProblem;
+  if (Array.isArray(req.tools) && req.tools.length) throw new AiError(503, "This AI feature runs on Claude, which is not set up on the server", "needs_claude");
   throw new AiError(503, "AI is not configured on the server", "not_configured");
 }
 

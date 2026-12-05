@@ -16,6 +16,9 @@ router.put("/bot-config", auth, whatsappBotController.updateBotConfig);
 router.post("/bot-config/knowledge/website", auth, whatsappBotController.importWebsite);
 router.delete("/bot-config/knowledge/website/:sourceId", auth, whatsappBotController.removeWebsite);
 router.post("/bot-config/test", auth, whatsappBotController.testAgent);
+router.post("/bot-config/knowledge/append", auth, whatsappBotController.appendKnowledge);
+// The WhatsApp AI Assistant: answers from the owner's own data; changes come back as cards to confirm.
+router.post("/assistant", auth, require("../modules/waAssistant/waAssistant.controller").chat);
 router.get("/bot-plans", auth, whatsappBotController.getChatbotPlans);
 router.post("/bot-plans", auth, staffPermission("WA_PLANS"), whatsappBotController.createChatbotPlan);
 router.put("/bot-plans/:planId", auth, staffPermission("WA_PLANS"), whatsappBotController.updateChatbotPlan);
