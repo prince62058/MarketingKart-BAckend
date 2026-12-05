@@ -168,8 +168,10 @@ test("a hot lead: reply sent, details saved on the contact, Hot lead label, chat
   assert.equal(contact.custom.ai_requirement, "2 kg kaju katli");
   assert.equal(contact.custom.ai_city, "Jaipur");
   assert.equal(contact.custom.ai_intent, "hot");
+  assert.equal(contact.custom.ai_score, 90, "hot (60) with every asked detail (30), first message");
   const fields = await models.Field.find({ userId: owner._id }).lean();
-  assert.deepEqual(fields.map((x) => x.key).sort(), ["ai_city", "ai_intent", "ai_requirement"]);
+  assert.deepEqual(fields.map((x) => x.key).sort(), ["ai_city", "ai_intent", "ai_requirement", "ai_score"]);
+  assert.equal(fields.find((x) => x.key === "ai_score").type, "Number");
   const chat = await models.Conversation.findById(conversation._id).lean();
   assert.equal(chat.isBotActive, false, "a person takes over");
   const label = await models.Label.findOne({ userId: owner._id, name: "Hot lead" }).lean();
@@ -200,7 +202,11 @@ test("HTTP: knowledge and sales settings are saved and checked; the test chat an
   const saved = await h.call("PUT", "/api/whatsapp/chat/bot-config", { token, body: { knowledge: "Cakes from ₹500.", sales: { goal: "sell", collect: ["name", "city"], notifyLeads: false } } });
   assert.equal(saved.status, 200, saved.text);
   assert.equal(saved.body.data.knowledge, "Cakes from ₹500.");
-  assert.deepEqual(saved.body.data.sales, { goal: "sell", collect: ["name", "city"], handoffHotLeads: true, notifyLeads: false });
+  assert.deepEqual(saved.body.data.sales, { goal: "sell", collect: ["name", "city"], handoffHotLeads: true, notifyLeads: false, reportLeadsToMeta: false });
+  const reporting = await h.call("PUT", "/api/whatsapp/chat/bot-config", { token, body: { sales: { reportLeadsToMeta: true } } });
+  assert.equal(reporting.status, 200, reporting.text);
+  assert.equal(reporting.body.data.sales.reportLeadsToMeta, true);
+  assert.equal(reporting.body.data.sales.notifyLeads, false, "other sales settings are kept");
   const badGoal = await h.call("PUT", "/api/whatsapp/chat/bot-config", { token, body: { sales: { goal: "spam" } } });
   assert.equal(badGoal.status, 400);
   const badField = await h.call("PUT", "/api/whatsapp/chat/bot-config", { token, body: { sales: { collect: ["aadhaar"] } } });
@@ -228,4 +234,105 @@ test("HTTP: knowledge and sales settings are saved and checked; the test chat an
   assert.equal(privateLink.status, 400);
   const missing = await h.call("DELETE", "/api/whatsapp/chat/bot-config/knowledge/website/64b000000000000000000000", { token });
   assert.equal(missing.status, 404);
+});
+
+test("lead score: intent, the asked details given, and engagement, the same every time", { skip }, () => {
+  const collect = ["name", "requirement", "city"];
+  const all = { name: "Ravi", requirement: "2 kg", city: "Jaipur" };
+  assert.equal(agent.leadScore({ intent: "hot", have: all, collect, customerMessages: 1 }), 90);
+  assert.equal(agent.leadScore({ intent: "hot", have: all, collect, customerMessages: 6 }), 100);
+  assert.equal(agent.leadScore({ intent: "warm", have: { city: "Pune" }, collect, customerMessages: 3 }), 50, "35 + 10 for one of three details + 5");
+  assert.equal(agent.leadScore({ intent: "cold", have: {}, collect }), 10);
+  assert.equal(agent.leadScore({ intent: "none", have: all, collect, customerMessages: 9 }), 0);
+  assert.equal(agent.leadScore({ intent: "hot", have: {}, collect: [], customerMessages: 5 }), 70, "nothing to collect: intent and engagement only");
+  assert.equal(agent.hasAllDetails({ have: all, collect }), true);
+  assert.equal(agent.hasAllDetails({ have: { name: "Ravi", city: " " }, collect: ["name", "city"] }), false);
+  assert.equal(agent.hasAllDetails({ have: all, collect: [] }), false, "nothing was asked");
+});
+
+test("AI leads from ads go to Meta only when the owner turned it on, for hot or fully detailed warm leads, and a later 'thanks' keeps the score", { skip }, async () => {
+  const conversions = require("../src/services/whatsappConversionService");
+  const real = conversions.reportAiLead;
+  const reported = [];
+  conversions.reportAiLead = async ({ userId, conversation }) => {
+    reported.push({ userId: String(userId), conversationId: String(conversation._id) });
+    return { status: 201 };
+  };
+  const say = async (conversation, json) => {
+    const world = stubWorld({ reply: "Ji, bataiye.", handoff: false, handoffReason: "", ...json });
+    try {
+      await bot.handleInbound({ conversation, textBody: `msg ${Math.random()}`, phoneNumberId: conversation.phoneNumberId, msgType: "TEXT" });
+    } finally {
+      world.restore();
+    }
+  };
+  try {
+    // Off (the default): a hot lead is saved but not reported.
+    const off = await f.makeUser({ name: "Owner off" });
+    const a = await setupChat(off);
+    await say(a.conversation, { lead: { name: "Ravi", requirement: "1 kg", city: "Jaipur" }, intent: "hot", handoff: false });
+    assert.equal(reported.length, 0);
+
+    const on = await f.makeUser({ name: "Owner on" });
+    const b = await setupChat(on);
+    await models.Config.updateOne({ userId: on._id }, { $set: { "sales.reportLeadsToMeta": true, "sales.handoffHotLeads": false } });
+    // Warm with a detail missing: not a lead for Meta yet.
+    await say(b.conversation, { lead: { name: "Ravi", requirement: "", city: "" }, intent: "warm" });
+    assert.equal(reported.length, 0);
+    // Warm with every asked detail: reported.
+    await say(b.conversation, { lead: { name: "Ravi", requirement: "gift boxes", city: "Jaipur" }, intent: "warm" });
+    assert.deepEqual(reported, [{ userId: String(on._id), conversationId: String(b.conversation._id) }]);
+    const scored = await models.Contact.findOne({ userId: on._id, phone: "919812345678" }).lean();
+    assert.ok(scored.custom.ai_score >= 65, `warm with every detail scores at least 65, got ${scored.custom.ai_score}`);
+    // "Thanks": not a sales message, so the score and the intent stay.
+    await say(b.conversation, { lead: { name: "", requirement: "", city: "" }, intent: "none" });
+    const after = await models.Contact.findOne({ userId: on._id, phone: "919812345678" }).lean();
+    assert.equal(after.custom.ai_score, scored.custom.ai_score);
+    assert.equal(after.custom.ai_intent, "warm");
+    assert.equal(reported.length, 1);
+  } finally {
+    conversions.reportAiLead = real;
+  }
+});
+
+test("reportAiLead: sends LeadSubmitted for an ad chat once, marked as reported by the AI; chats not from an ad are left alone", { skip }, async () => {
+  const conversions = require("../src/services/whatsappConversionService");
+  const Event = require("../src/models/whatsappConversionEventModel");
+  const owner = await f.makeUser({ name: "Ad owner" });
+  const business = await f.makeBusiness(owner);
+  const account = await models.Account.create({ userId: owner._id, phoneNumberId: "PN-AD", wabaId: "1029384756", accessToken: "tok", status: "CONNECTED", connectedVia: "EMBEDDED_SIGNUP" });
+  const fromAd = await models.Conversation.create({
+    businessId: business._id, wabaId: "1029384756", phoneNumberId: "PN-AD", customerPhone: "919800011111",
+    ctwa: { clid: "CLID-1", adId: "120200000001", headline: "Diwali boxes", capturedAt: new Date() },
+  });
+  const organic = await models.Conversation.create({ businessId: business._id, wabaId: "1029384756", phoneNumberId: "PN-AD", customerPhone: "919800022222" });
+  const posts = [];
+  const graph = {
+    get: async () => ({ data: [{ id: "555000111" }] }),
+    post: async (path, body) => {
+      posts.push({ path, body });
+      return { events_received: 1, fbtrace_id: "trace" };
+    },
+  };
+  const deps = { Conversation: models.Conversation, Business: require("../src/models/businessModel"), Account: models.Account, ConversionEvent: Event, graph, now: () => new Date(), config: () => ({}) };
+
+  const first = await conversions.reportAiLead({ userId: owner._id, conversation: fromAd }, deps);
+  assert.equal(first.status, 201, JSON.stringify(first));
+  assert.equal(first.body.data.source, "ai");
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].path, "/555000111/events");
+  assert.equal(posts[0].body.data[0].event_name, "LeadSubmitted");
+  assert.equal(posts[0].body.data[0].user_data.ctwa_clid, "CLID-1");
+  const saved = await Event.findOne({ conversationId: fromAd._id }).lean();
+  assert.equal(saved.source, "ai");
+  assert.equal(saved.adId, "120200000001");
+
+  assert.equal(await conversions.reportAiLead({ userId: owner._id, conversation: fromAd }, deps), null, "a chat is reported once");
+  assert.equal(posts.length, 1);
+
+  const notAd = await conversions.reportAiLead({ userId: owner._id, conversation: organic }, deps);
+  assert.equal(notAd.status, 409);
+  assert.equal(notAd.body.code, "NOT_FROM_AD");
+  assert.equal(await Event.countDocuments({ conversationId: organic._id }), 0);
+  assert.ok(account);
 });

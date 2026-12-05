@@ -126,6 +126,7 @@ const REVIEW_SYSTEM = [
   "If there is little data (under about 1,000 impressions, or under two days of delivery), say it is too early to judge and suggest keep_running.",
   "verdict: good, okay or poor. headline: one short line (under 60 characters). summary: two or three plain sentences an owner understands, quoting the numbers that matter.",
   "suggestions: one to four, most important first. Actions: keep_running, pause (only when it clearly wastes money), new_creative (people see it but do not click), change_audience (clicks are cheap but results are poor, or one age group or gender does all the work), add_budget (results are good and the ad is close to its end), follow_up_leads (leads are coming in and need quick replies). title: under 40 characters. why: one sentence citing the number.",
+  "When WhatsApp lead quality is given, judge a chat ad by its qualified leads and sales, not only by its chats: many chats but few hot or warm leads means the ad or audience brings the wrong people (new_creative or change_audience); good leads at a fair cost mean keep_running or add_budget; hot leads waiting mean follow_up_leads.",
   "Use only the numbers given. Do not invent results. Reply with the JSON object only.",
 ].join("\n");
 
@@ -439,7 +440,20 @@ function daysBetween(from, to) {
   return Math.max(0, Math.round((b - a) / 864e5));
 }
 
-function reviewFacts({ campaign, report, now }) {
+/** One line on what the ad's WhatsApp chats turned into, from the AI Sales Agent and the reported events. */
+function whatsappLine(whatsapp, spend) {
+  if (!whatsapp || !whatsapp.chats) return null;
+  const qualified = whatsapp.hot + whatsapp.warm;
+  const parts = [
+    `WhatsApp chats from this ad tracked in MarketingKart: ${whatsapp.chats}${whatsapp.capped ? "+" : ""}.`,
+    `The AI sales agent rated ${whatsapp.hot} as hot and ${whatsapp.warm} as warm leads, ${whatsapp.cold} as just looking${whatsapp.averageScore != null ? `; average lead score ${whatsapp.averageScore}/100` : ""}.`,
+    qualified && Number(spend) > 0 ? `Cost per hot or warm lead ${inr(spend / qualified)}.` : null,
+    `Reported to Meta: ${whatsapp.leadsReported} lead(s), ${whatsapp.sales} sale(s)${whatsapp.salesValue ? ` worth ${inr(whatsapp.salesValue)}` : ""}.`,
+  ];
+  return parts.filter(Boolean).join(" ");
+}
+
+function reviewFacts({ campaign, report, now, whatsapp }) {
   const k = report.kpi || {};
   const results = Number(report.totalLeads || (report.results && report.results.results) || 0);
   const ranDays = daysBetween(campaign.startDate, now);
@@ -460,6 +474,7 @@ function reviewFacts({ campaign, report, now }) {
     report.ageBreakdown && report.ageBreakdown.length ? `By age:\n${top(report.ageBreakdown, "age").join("\n")}` : null,
     report.genderBreakdown && report.genderBreakdown.length ? `By gender:\n${top(report.genderBreakdown, "gender").join("\n")}` : null,
     report.platformBreakdown && report.platformBreakdown.length ? `By platform:\n${top(report.platformBreakdown, "platform").join("\n")}` : null,
+    whatsappLine(whatsapp, k.spend),
   ].filter(Boolean).join("\n");
 }
 
@@ -467,7 +482,7 @@ function reviewFacts({ campaign, report, now }) {
  * review({ userId, campaign, report, now }, deps) -> { verdict, headline, summary, suggestions, source }
  * An ad Meta has no numbers for yet is answered without calling the AI.
  */
-async function review({ userId, campaign, report, now = new Date() }, deps = {}) {
+async function review({ userId, campaign, report, whatsapp = null, now = new Date() }, deps = {}) {
   const complete = deps.complete || ai.complete;
   if (!report || !report.hasMetaData || !Number((report.kpi || {}).impressions)) {
     return {
@@ -484,7 +499,7 @@ async function review({ userId, campaign, report, now = new Date() }, deps = {})
     feature: "ads_review",
     userId,
     system: REVIEW_SYSTEM,
-    messages: [{ role: "user", content: reviewFacts({ campaign, report, now }) }],
+    messages: [{ role: "user", content: reviewFacts({ campaign, report, now, whatsapp }) }],
     maxTokens: 900,
     json: REVIEW_SCHEMA,
     timeoutMs: 60000,
@@ -508,4 +523,4 @@ async function review({ userId, campaign, report, now = new Date() }, deps = {})
   };
 }
 
-module.exports = { draft, review, chooseBudget, appLinkIn, reviewFacts, AD_TYPES, DRAFT_SCHEMA, REVIEW_SCHEMA, NET_RATE };
+module.exports = { draft, review, chooseBudget, appLinkIn, reviewFacts, whatsappLine, AD_TYPES, DRAFT_SCHEMA, REVIEW_SCHEMA, NET_RATE };

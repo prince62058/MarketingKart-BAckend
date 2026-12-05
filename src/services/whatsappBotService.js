@@ -7,6 +7,7 @@ const whatsappCloudApiService = require("./whatsappCloudApiService");
 const logger = require("../utils/logger");
 const chatbotAccess = require("./whatsappChatbotAccess");
 const salesAgent = require("./whatsappSalesAgent");
+const conversions = require("./whatsappConversionService");
 
 const normalize = (text) =>
   String(text || "")
@@ -393,7 +394,9 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
       throw err;
     }
 
-    if (answer) await afterReply({ account, conversation, config: effectiveConfig, answer });
+    // This message plus the customer's earlier ones in the recent history.
+    const customerMessages = history.filter((m) => m.role === "user").length + 1;
+    if (answer) await afterReply({ account, conversation, config: effectiveConfig, answer, customerMessages });
   } catch (err) {
     logger.error("[whatsappBot] handleInbound failed", { message: err?.message || String(err) });
     console.error("[whatsappBot] handleInbound failed:", err?.message || err);
@@ -401,15 +404,33 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
 }
 
 /**
- * What the Sales Agent learned from a reply: the customer's details go on their contact, a hot lead gets
- * the "Hot lead" label, a chat the agent hands over stops getting AI replies, and the owner is told.
+ * What the Sales Agent learned from a reply: the customer's details and lead score go on their contact, a
+ * hot lead gets the "Hot lead" label, a chat the agent hands over stops getting AI replies, the owner is
+ * told, and (if the owner turned it on) a real lead from a Click-to-WhatsApp ad is reported to Meta.
  * Never throws: the customer already has their reply.
  */
-async function afterReply({ account, conversation, config, answer }) {
+async function afterReply({ account, conversation, config, answer, customerMessages = 1 }) {
   const sales = config.sales || {};
   try {
+    let saved = null;
     if (sales.goal !== "answer" || answer.intent === "hot") {
-      await salesAgent.saveLead({ userId: account.userId, conversation, lead: answer.lead, intent: answer.intent });
+      saved = await salesAgent.saveLead({
+        userId: account.userId,
+        conversation,
+        lead: answer.lead,
+        intent: answer.intent,
+        collect: salesAgent.collectFor(config),
+        customerMessages,
+      });
+    }
+    // A real lead: ready to buy, or interested and has given every detail the owner asked for.
+    const qualified = answer.intent === "hot" || (answer.intent === "warm" && saved?.complete);
+    if (sales.reportLeadsToMeta === true && saved && qualified) {
+      const sent = await conversions.reportAiLead({ userId: account.userId, conversation });
+      const code = sent && sent.body && sent.body.code;
+      if (sent && sent.status >= 400 && code !== "NOT_FROM_AD") {
+        logger.warn("[whatsappBot] reporting the AI lead to Meta failed", { conversationId: String(conversation._id), code });
+      }
     }
     if (answer.handoff) {
       conversation.isBotActive = false;

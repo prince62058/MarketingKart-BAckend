@@ -18,6 +18,8 @@ const whatsappConversionEventSchema = new mongoose.Schema(
     value: { type: Number, default: 0 },
     currency: { type: String, default: "INR" },
     adId: String,
+    // Who reported it: the owner from the chat, or the AI Sales Agent (only when the owner turned that on).
+    source: { type: String, enum: ["owner", "ai"], default: "owner" },
     status: { type: String, enum: ["SENDING", "SENT", "FAILED"], default: "SENDING" },
     attempts: { type: Number, default: 1 },
     // When the current send started. A SENDING row older than the lock window can be taken over.

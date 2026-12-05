@@ -80,7 +80,7 @@ const TOOLS = [
   },
   {
     name: "find_leads",
-    description: "Customers the AI chatbot marked as leads (hot = ready to buy, warm = interested), with what they need and their city, newest first.",
+    description: "Customers the AI chatbot marked as leads (hot = ready to buy, warm = interested), with a lead score from 0 to 100 (intent, details given, engagement), what they need and their city, best first.",
     input_schema: {
       type: "object",
       properties: {
@@ -342,7 +342,7 @@ async function findLeads({ userId }, input = {}) {
   const since = new Date(Date.now() - days * 86400000);
   const rows = await Contact.find({ userId, "custom.ai_intent": { $in: intents }, updatedAt: { $gte: since } })
     .select("name phone custom updatedAt")
-    .sort({ updatedAt: -1 })
+    .sort({ "custom.ai_score": -1, updatedAt: -1 })
     .limit(25)
     .lean();
   return {
@@ -352,6 +352,7 @@ async function findLeads({ userId }, input = {}) {
       name: c.name || null,
       phone: c.phone,
       intent: c.custom?.ai_intent,
+      score: Number(c.custom?.ai_score) || null,
       needs: clip(c.custom?.ai_requirement, 160) || null,
       city: clip(c.custom?.ai_city, 60) || null,
       budget: clip(c.custom?.ai_budget, 60) || null,

@@ -250,3 +250,47 @@ test("HTTP: the draft needs the caller's own business and some input; the review
   assert.equal(mine.status, 200, mine.text);
   assert.equal(mine.body.data.verdict, "too_early");
 });
+
+test("review: an ad's WhatsApp chats are judged by the AI lead ratings and the sales reported, matched by the Meta ad id", { skip }, async () => {
+  const { adChatResults } = require("../src/services/whatsappAdResults");
+  const Conversation = require("../src/models/whatsappConversationModel");
+  const Account = require("../src/models/whatsappAccountModel");
+  const Contact = require("../src/models/whatsappContactModel");
+  const Event = require("../src/models/whatsappConversionEventModel");
+  const owner = await f.makeUser({ name: "Ad review owner" });
+  await Account.create({ userId: owner._id, phoneNumberId: "PN-REVIEW", wabaId: "77", accessToken: "t", status: "CONNECTED" });
+  const ratings = [{ ai_intent: "hot", ai_score: 90 }, { ai_intent: "warm", ai_score: 50 }, { ai_intent: "cold", ai_score: 10 }, null];
+  for (let i = 0; i < ratings.length; i += 1) {
+    const phone = `91988000000${i}`;
+    const chat = await Conversation.create({ wabaId: "77", phoneNumberId: "PN-REVIEW", customerPhone: phone, ctwa: { adId: "AD-REVIEW-1", capturedAt: new Date() } });
+    if (ratings[i]) await Contact.create({ userId: owner._id, phone, custom: ratings[i] });
+    if (i === 0) {
+      await Event.create({ conversationId: chat._id, userId: owner._id, eventName: "Purchase", eventId: `e${i}`, value: 1800, adId: "AD-REVIEW-1", status: "SENT" });
+      await Event.create({ conversationId: chat._id, userId: owner._id, eventName: "LeadSubmitted", eventId: `l${i}`, adId: "AD-REVIEW-1", status: "SENT" });
+    }
+  }
+  // Another ad's chat and another owner's same phone do not count.
+  await Conversation.create({ wabaId: "77", phoneNumberId: "PN-REVIEW", customerPhone: "919880009999", ctwa: { adId: "AD-OTHER", capturedAt: new Date() } });
+  const stranger = await f.makeUser({ name: "Someone else" });
+  await Contact.create({ userId: stranger._id, phone: "919880000003", custom: { ai_intent: "hot", ai_score: 99 } });
+
+  const results = await adChatResults(["AD-REVIEW-1", "", null]);
+  assert.deepEqual(results, { chats: 4, hot: 1, warm: 1, cold: 1, scored: 3, averageScore: 50, leadsReported: 1, sales: 1, salesValue: 1800, capped: false });
+  assert.equal(await adChatResults(["AD-NOBODY"]), null, "no chats here: nothing is said about WhatsApp");
+  assert.equal(await adChatResults([]), null);
+
+  let facts = "";
+  const complete = async req => {
+    facts = req.messages[0].content;
+    assert.match(req.system, /qualified leads and sales/);
+    return { json: { verdict: "okay", headline: "Chats come, few buy", summary: "4 chats, 1 hot lead and 1 sale of ₹1,800.", suggestions: [{ action: "follow_up_leads", title: "Call the hot lead", why: "1 hot lead is waiting." }] } };
+  };
+  const report = { hasMetaData: true, totalLeads: 4, kpi: { reach: 3000, impressions: 5000, clicks: 60, linkClicks: 50, ctr: 1.2, cpc: 10, cpm: 120, spend: 600, frequency: 1.6 } };
+  await agent.review({ userId: "u1", campaign: { title: "Diwali" }, report, whatsapp: results }, { complete });
+  assert.match(facts, /WhatsApp chats from this ad tracked in MarketingKart: 4\./);
+  assert.match(facts, /1 as hot and 1 as warm leads, 1 as just looking; average lead score 50\/100/);
+  assert.match(facts, /Cost per hot or warm lead ₹300/);
+  assert.match(facts, /1 lead\(s\), 1 sale\(s\) worth ₹1,800/);
+  await agent.review({ userId: "u1", campaign: { title: "Diwali" }, report }, { complete });
+  assert.doesNotMatch(facts, /WhatsApp/, "without chats the review is about Meta's numbers only");
+});

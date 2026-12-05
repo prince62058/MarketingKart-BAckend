@@ -107,6 +107,13 @@ exports.review = async (req, res) => {
   const found = await loadAdInsightsReport(internalCampaignId);
   if (!found) return refuse(res, 404, "Not found");
   const { campaign, report } = found;
+  // What the ad's WhatsApp chats became (AI lead ratings, reported leads and sales); the review works without it.
+  let whatsapp = null;
+  try {
+    whatsapp = await require("../../services/whatsappAdResults").adChatResults(found.adIds || [campaign.mainAdId, campaign.metaAdId]);
+  } catch (error) {
+    logger.warn(`[ADS AGENT] WhatsApp results for the review failed: ${error.message}`);
+  }
 
   try {
     const result = await service.review({
@@ -120,8 +127,9 @@ exports.review = async (req, res) => {
         totalBudget: campaign.totalBudget,
       },
       report,
+      whatsapp,
     });
-    return res.status(200).json(responseBuilder(apiResponseStatusCode[200], "Ad review ready", result));
+    return res.status(200).json(responseBuilder(apiResponseStatusCode[200], "Ad review ready", { ...result, whatsapp }));
   } catch (error) {
     if (!error.status) throw error;
     if (error.status >= 500) logger.error(`[ADS AGENT] review failed: ${error.message}`);

@@ -3075,7 +3075,9 @@ async function loadAdInsightsReport(internalCampaignId, { refresh = false } = {}
       },
     });
   }
-  return { campaign, report };
+  // Every Meta ad id this campaign is known by, so other screens can match its WhatsApp chats.
+  const adIds = [...new Set([insightSource.mainAdId, campaign.metaAdId].filter(Boolean).map(String))];
+  return { campaign, report, adIds };
 }
 exports.loadAdInsightsReport = loadAdInsightsReport;
 

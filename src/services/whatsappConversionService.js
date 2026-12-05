@@ -181,6 +181,7 @@ const describeEvent = (record) =>
         value: record.value ?? 0,
         currency: record.currency || CURRENCY,
         attempts: record.attempts ?? 1,
+        source: record.source || "owner",
         sentAt: record.sentAt || null,
         errorCode: record.status === "FAILED" ? record.errorCode || null : null,
         errorMessage: record.status === "FAILED" ? record.errorMessage || null : null,
@@ -190,7 +191,7 @@ const describeEvent = (record) =>
 // Reserve the (conversation, event) slot before calling Meta, so two taps or two devices can never
 // report the same lead or sale twice. Only a failed send, or one stuck far longer than a send can
 // take, is tried again, and it keeps its event_id.
-async function claimEvent({ conversation, account, userId, eventName, value, now }, deps) {
+async function claimEvent({ conversation, account, userId, eventName, value, now, source = "owner" }, deps) {
   const slot = { conversationId: conversation._id, eventName };
   const attempt = { value, currency: CURRENCY, eventTime: now, lockedAt: now };
   try {
@@ -203,6 +204,7 @@ async function claimEvent({ conversation, account, userId, eventName, value, now
       phoneNumberId: conversation.phoneNumberId,
       adId: conversation.ctwa?.adId,
       eventId: `wa-${conversation._id}-${eventName}`,
+      source,
       status: "SENDING",
       attempts: 1,
     });
@@ -256,7 +258,7 @@ async function sendEvent({ datasetId, account, clid, record }, deps) {
 }
 
 // POST /api/whatsapp/chat/conversations/:conversationId/conversion  { event: "lead"|"purchase", value }
-async function markConversation({ userId, conversationId, event, value }, deps = defaultDeps) {
+async function markConversation({ userId, conversationId, event, value, source = "owner" }, deps = defaultDeps) {
   const input = readInput({ event, value });
   if (input.error) return input.error;
 
@@ -275,7 +277,7 @@ async function markConversation({ userId, conversationId, event, value }, deps =
   }
 
   const claim = await claimEvent(
-    { conversation, account, userId, eventName: input.eventName, value: input.value, now: deps.now() },
+    { conversation, account, userId, eventName: input.eventName, value: input.value, now: deps.now(), source: source === "ai" ? "ai" : "owner" },
     deps
   );
   if (claim.reply) return claim.reply;
@@ -323,6 +325,18 @@ async function markConversation({ userId, conversationId, event, value }, deps =
   return ok(201, `${label} reported to Meta`, describeEvent({ ...record, ...sent }));
 }
 
+/**
+ * The Sales Agent found a real lead in this chat and the owner lets it report leads: tell Meta, so the
+ * Click-to-WhatsApp ad that brought the customer learns which people turn into leads. Tried once per
+ * chat; a failed send stays on the chat for the owner to retry, and a lead already reported is kept.
+ */
+async function reportAiLead({ userId, conversation }, deps = defaultDeps) {
+  if (!conversation?._id) return null;
+  const tried = await deps.ConversionEvent.exists({ conversationId: conversation._id, eventName: EVENTS.lead });
+  if (tried) return null;
+  return markConversation({ userId, conversationId: String(conversation._id), event: "lead", source: "ai" }, deps);
+}
+
 // GET /api/whatsapp/chat/conversations/:conversationId/conversion
 async function getConversionState({ userId, conversationId }, deps = defaultDeps) {
   const { conversation, error } = await loadOwnedConversation(userId, conversationId, deps);
@@ -362,5 +376,6 @@ module.exports = {
   getOrCreateDataset,
   describeGraphError,
   markConversation,
+  reportAiLead,
   getConversionState,
 };

@@ -78,6 +78,7 @@ const toPublic = (doc) => {
       collect: Array.isArray(obj.sales?.collect) ? obj.sales.collect : ["name", "requirement"],
       handoffHotLeads: obj.sales?.handoffHotLeads !== false,
       notifyLeads: obj.sales?.notifyLeads !== false,
+      reportLeadsToMeta: obj.sales?.reportLeadsToMeta === true,
     },
     updatedAt: obj.updatedAt,
     createdAt: obj.createdAt,
@@ -93,6 +94,7 @@ function cleanSales(body, current = {}) {
     collect: Array.isArray(current.collect) ? current.collect : ["name", "requirement"],
     handoffHotLeads: current.handoffHotLeads !== false,
     notifyLeads: current.notifyLeads !== false,
+    reportLeadsToMeta: current.reportLeadsToMeta === true,
   };
   if (body.goal !== undefined) {
     if (!["answer", "leads", "sell"].includes(body.goal)) throw Object.assign(new Error("Choose what the agent should do: answer, leads or sell."), { status: 400 });
@@ -106,6 +108,7 @@ function cleanSales(body, current = {}) {
   }
   if (typeof body.handoffHotLeads === "boolean") sales.handoffHotLeads = body.handoffHotLeads;
   if (typeof body.notifyLeads === "boolean") sales.notifyLeads = body.notifyLeads;
+  if (typeof body.reportLeadsToMeta === "boolean") sales.reportLeadsToMeta = body.reportLeadsToMeta;
   return sales;
 }
 

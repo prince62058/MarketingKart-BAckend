@@ -98,6 +98,8 @@ const whatsappChatbotConfigSchema = new mongoose.Schema(
       // A ready-to-buy customer is handed to a person, who closes the sale.
       handoffHotLeads: { type: Boolean, default: true },
       notifyLeads: { type: Boolean, default: true },
+      // Report a lead the agent finds in a chat from a Click-to-WhatsApp ad to Meta (Conversions API).
+      reportLeadsToMeta: { type: Boolean, default: false },
     },
   },
   { timestamps: true }

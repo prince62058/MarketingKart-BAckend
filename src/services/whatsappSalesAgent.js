@@ -32,6 +32,31 @@ const FIELD_WORDS = {
 
 const HOT_LABEL = { name: "Hot lead", color: "#e11d48" };
 
+// The 0-100 lead score kept on the contact next to the intent, so leads can be sorted and compared.
+const SCORE_FIELD = { key: "ai_score", name: "Lead score (AI)", type: "Number" };
+const INTENT_POINTS = { hot: 60, warm: 35, cold: 10 };
+
+/**
+ * How promising a customer is, from what the agent saw: its read of their intent (up to 60), how many of
+ * the details the owner asked for they have given (up to 30) and how engaged they are (up to 10).
+ * The same inputs always give the same score, so the owner can see why one lead ranks above another.
+ */
+function leadScore({ intent, have = {}, collect = [], customerMessages = 1 }) {
+  const base = INTENT_POINTS[intent];
+  if (!base) return 0;
+  const asked = collect.filter((f) => LEAD_FIELDS.includes(f));
+  const got = asked.filter((f) => String(have[f] || "").trim()).length;
+  const details = asked.length ? Math.round((30 * got) / asked.length) : 0;
+  const engaged = customerMessages >= 5 ? 10 : customerMessages >= 3 ? 5 : 0;
+  return Math.min(100, base + details + engaged);
+}
+
+/** True when the customer has given every detail the owner asked for (and there was something to ask). */
+function hasAllDetails({ have = {}, collect = [] }) {
+  const asked = collect.filter((f) => LEAD_FIELDS.includes(f));
+  return asked.length > 0 && asked.every((f) => String(have[f] || "").trim());
+}
+
 /** The reply's JSON schema. `lead` holds only the details this owner collects, so the AI is not nudged to ask for others. */
 function schemaFor(collect) {
   const fields = LEAD_FIELDS.filter((f) => collect.includes(f));
@@ -195,12 +220,12 @@ async function knownDetails(userId, phone) {
   return known;
 }
 
-async function ensureFields(userId, fields) {
+async function ensureFields(userId, specs) {
   await Promise.all(
-    fields.map((field) =>
+    specs.map((spec) =>
       ContactField.updateOne(
-        { userId, key: FIELD_KEYS[field].key },
-        { $setOnInsert: { name: FIELD_KEYS[field].name, type: FIELD_KEYS[field].type } },
+        { userId, key: spec.key },
+        { $setOnInsert: { name: spec.name, type: spec.type } },
         { upsert: true }
       ).catch((err) => {
         if (err && err.code !== 11000) throw err;
@@ -210,12 +235,13 @@ async function ensureFields(userId, fields) {
 }
 
 /**
- * Saves what the agent learned onto the customer's contact (creating it if needed) and, for a hot lead,
- * puts the "Hot lead" label on the chat. Returns true when something new was learned.
+ * Saves what the agent learned onto the customer's contact (creating it if needed), with a lead score,
+ * and for a hot lead puts the "Hot lead" label on the chat.
+ * Returns { learned: something new was learned, score, complete: every asked-for detail is known }.
  */
-async function saveLead({ userId, conversation, lead, intent }) {
+async function saveLead({ userId, conversation, lead, intent, collect = [], customerMessages = 1 }) {
   const phone = String(conversation.customerPhone || "").replace(/\D/g, "");
-  if (!userId || !phone) return false;
+  if (!userId || !phone) return { learned: false, score: 0, complete: false };
   const set = {};
   const fields = [];
   for (const [field, spec] of Object.entries(FIELD_KEYS)) {
@@ -229,7 +255,20 @@ async function saveLead({ userId, conversation, lead, intent }) {
   const learned =
     fields.some((f) => f !== "intent" && custom[FIELD_KEYS[f].key] !== lead[f]) || Boolean(lead.name && !(existing && existing.name));
   if (lead.name && !(existing && existing.name)) set.name = lead.name.slice(0, 120);
-  if (fields.length) await ensureFields(userId, fields);
+
+  // Everything known about the customer now: what the contact had, plus what this reply added.
+  const have = { name: lead.name || (existing && existing.name) || "" };
+  for (const [field, spec] of Object.entries(FIELD_KEYS)) {
+    if (field !== "intent") have[field] = lead[field] || custom[spec.key] || "";
+  }
+  const score = leadScore({ intent, have, collect, customerMessages });
+  // A reply that is not about buying ("thanks", "ok") keeps the score the customer already earned.
+  const specs = fields.map((f) => FIELD_KEYS[f]);
+  if (intent && intent !== "none") {
+    set[`custom.${SCORE_FIELD.key}`] = score;
+    specs.push(SCORE_FIELD);
+  }
+  if (specs.length) await ensureFields(userId, specs);
 
   if (Object.keys(set).length || !existing) {
     const update = { $set: set, $setOnInsert: { source: "Organic", subscribed: true } };
@@ -255,7 +294,7 @@ async function saveLead({ userId, conversation, lead, intent }) {
       await conversation.save();
     }
   }
-  return learned;
+  return { learned, score: intent && intent !== "none" ? score : Number(custom[SCORE_FIELD.key]) || 0, complete: hasAllDetails({ have, collect }) };
 }
 
 // One alert per chat per few hours, so a long chat with a hot customer does not ping the owner every message.
@@ -292,4 +331,4 @@ function resetForTests() {
   alerted.clear();
 }
 
-module.exports = { reply, systemPrompt, saveLead, knownDetails, alertOwner, tidyLead, schemaFor, REPLY_SCHEMA, FIELD_KEYS, HOT_LABEL, resetForTests };
+module.exports = { reply, systemPrompt, saveLead, knownDetails, alertOwner, tidyLead, schemaFor, collectFor, leadScore, hasAllDetails, REPLY_SCHEMA, FIELD_KEYS, SCORE_FIELD, HOT_LABEL, resetForTests };
