@@ -24,6 +24,7 @@ const AdErrorLog = require("../models/AdErrorLog");
 const internalCampaignServices = require("../services/internalCampiagnService");
 const { generateInvoice } = require("./invoiceController");
 const { suggestInterests } = require("../services/interestSuggestService");
+const { searchAdInterests } = require("../helpers/metaTargetingSearch");
 const mongoose = require("mongoose");
 const { createTransaction } = require("./transtionController");
 const Transaction = require("../models/transtionModel");
@@ -3018,6 +3019,66 @@ exports.getInternalCampiagnById = async (req, res) => {
  * `refresh=1` bypasses the 60s insights cache, which is what pull-to-refresh
  * on the phone sends.
  */
+/**
+ * The report for one ad (see above), or null when there is no such campaign. Shared by the Ad Detail
+ * screen and the Ads Agent review, so both read the same numbers.
+ */
+async function loadAdInsightsReport(internalCampaignId, { refresh = false } = {}) {
+  const campaign = await internalCampaignModel
+    .findById(internalCampaignId)
+    .populate("externalCampiagnId", "meta_CampaignId")
+    .populate("addTypeId", "title advertisementType");
+  if (!campaign) return null;
+
+  const addDetails = await addDetailsModel.findOne({
+    $or: [
+      { internalCampiagnId: campaign._id },
+      ...(campaign.facebookAdSetId ? [{ metaAdsetId: campaign.facebookAdSetId }] : []),
+      ...(campaign.instaAdSetId ? [{ metaAdsetId: campaign.instaAdSetId }] : []),
+    ],
+  });
+
+  // The ad id lives on the campaign for ads we created and on adsDetails for
+  // ads recreated later; feeding both in keeps insights working either way.
+  const insightSource = {
+    ...(campaign.toObject ? campaign.toObject() : campaign),
+    mainAdId: campaign.mainAdId || addDetails?.mainAdId || null,
+  };
+
+  const [insights, leadDocs] = await Promise.all([
+    getCampaignInsights(insightSource, {
+      breakdowns: true,
+      maxAgeMs: refresh ? 0 : undefined,
+    }),
+    // Real leads, not Meta's estimate: these are the rows the Leads tab shows,
+    // so the two screens can never disagree about how many leads an ad got.
+    leadModel
+      .find({ $or: campaignLeadMatch(campaign, addDetails) })
+      .select("createdAt createdTime")
+      .lean(),
+  ]);
+
+  const report = buildAdInsightsReport({ campaign, insights, leadDocs });
+
+  // Keep the ads list, the wallet and the admin panel on the same numbers.
+  if (insights.hasMetaData) {
+    await internalCampaignModel.findByIdAndUpdate(campaign._id, {
+      $set: {
+        totalReach: report.kpi.reach,
+        totalImpression: report.kpi.impressions,
+        totalClicks: report.kpi.clicks,
+        ...(insights.kpi.spend
+          ? { totalSpendBudget: report.kpi.spend, spendAmount: report.kpi.spend }
+          : {}),
+        totalLeads: report.totalLeads,
+        updatedAt: new Date(),
+      },
+    });
+  }
+  return { campaign, report };
+}
+exports.loadAdInsightsReport = loadAdInsightsReport;
+
 exports.getAdInsightsReport = async (req, res) => {
   try {
     const { internalCampaignId, refresh } = req.query;
@@ -3027,64 +3088,17 @@ exports.getAdInsightsReport = async (req, res) => {
         .send({ success: false, message: "A valid internalCampaignId is required" });
     }
 
-    const campaign = await internalCampaignModel
-      .findById(internalCampaignId)
-      .populate("externalCampiagnId", "meta_CampaignId")
-      .populate("addTypeId", "title advertisementType");
-    if (!campaign) {
-      return res.status(404).send({ success: false, message: "Campaign not found" });
-    }
-
-    const addDetails = await addDetailsModel.findOne({
-      $or: [
-        { internalCampiagnId: campaign._id },
-        ...(campaign.facebookAdSetId ? [{ metaAdsetId: campaign.facebookAdSetId }] : []),
-        ...(campaign.instaAdSetId ? [{ metaAdsetId: campaign.instaAdSetId }] : []),
-      ],
+    const found = await loadAdInsightsReport(internalCampaignId, {
+      refresh: String(refresh) === "1" || String(refresh) === "true",
     });
-
-    // The ad id lives on the campaign for ads we created and on adsDetails for
-    // ads recreated later; feeding both in keeps insights working either way.
-    const insightSource = {
-      ...(campaign.toObject ? campaign.toObject() : campaign),
-      mainAdId: campaign.mainAdId || addDetails?.mainAdId || null,
-    };
-
-    const [insights, leadDocs] = await Promise.all([
-      getCampaignInsights(insightSource, {
-        breakdowns: true,
-        maxAgeMs: String(refresh) === "1" || String(refresh) === "true" ? 0 : undefined,
-      }),
-      // Real leads, not Meta's estimate: these are the rows the Leads tab shows,
-      // so the two screens can never disagree about how many leads an ad got.
-      leadModel
-        .find({ $or: campaignLeadMatch(campaign, addDetails) })
-        .select("createdAt createdTime")
-        .lean(),
-    ]);
-
-    const report = buildAdInsightsReport({ campaign, insights, leadDocs });
-
-    // Keep the ads list, the wallet and the admin panel on the same numbers.
-    if (insights.hasMetaData) {
-      await internalCampaignModel.findByIdAndUpdate(campaign._id, {
-        $set: {
-          totalReach: report.kpi.reach,
-          totalImpression: report.kpi.impressions,
-          totalClicks: report.kpi.clicks,
-          ...(insights.kpi.spend
-            ? { totalSpendBudget: report.kpi.spend, spendAmount: report.kpi.spend }
-            : {}),
-          totalLeads: report.totalLeads,
-          updatedAt: new Date(),
-        },
-      });
+    if (!found) {
+      return res.status(404).send({ success: false, message: "Campaign not found" });
     }
 
     return res.status(200).send({
       success: true,
       message: "Ad insights report fetched",
-      data: report,
+      data: found.report,
     });
   } catch (error) {
     console.error("getAdInsightsReport error:", error);
@@ -3333,19 +3347,6 @@ exports.targetingLocation = async (req, res) => {
     });
   }
 };
-
-async function searchAdInterests(accessToken, term) {
-  const response = await axios.get("https://graph.facebook.com/v22.0/search", {
-    params: {
-      type: "adinterest",
-      q: String(term || "").trim().slice(0, 80),
-      access_token: accessToken,
-      limit: 5,
-    },
-    timeout: 12000,
-  });
-  return response?.data?.data || [];
-}
 
 exports.targetingInterest = async (req, res) => {
   try {

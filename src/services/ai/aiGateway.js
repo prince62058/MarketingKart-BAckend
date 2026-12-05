@@ -37,6 +37,8 @@ const FEATURES = {
   campaign_name: { effort: "low", headroom: 1500 },
   video_script: { effort: "low", headroom: 2000 },
   developer_chat: { effort: "low", headroom: 2000 },
+  ads_agent: { effort: "medium", headroom: 8000 },
+  ads_review: { effort: "low", headroom: 3000 },
 };
 const DEFAULT_MODEL = "claude-opus-5-5";
 // Models that accept the server-side refusal fallback ("default" picks the rescue model by category).
