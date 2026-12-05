@@ -322,7 +322,7 @@ async function status(clients = {}) {
     return { ...base, check: { ok: true } };
   } catch (error) {
     const auth = error instanceof Anthropic.AuthenticationError || error?.status === 401;
-    return { ...base, check: { ok: false, error: auth ? "The Claude API key was rejected. Use a Console API key (it starts with sk-ant-api)." : String(error.message || error).slice(0, 200) } };
+    return { ...base, check: { ok: false, error: auth ? "The Claude API key was rejected: it may be expired, deleted or mistyped. Check it under Keys in Claude Console." : String(error.message || error).slice(0, 200) } };
   }
 }
 

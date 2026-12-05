@@ -169,7 +169,7 @@ test("status reports a working key, a rejected key, and a missing key without ex
   assert.equal(good.features.chatbot, "claude-opus-5-5");
   const bad = await ai.status({ anthropic: fakeClaude({ retrieveThrows: Object.assign(new Error("invalid x-api-key"), { status: 401 }) }) });
   assert.equal(bad.check.ok, false);
-  assert.match(bad.check.error, /sk-ant-api/);
+  assert.match(bad.check.error, /Claude Console/);
   const none = await ai.status();
   assert.equal(none.claudeKeySet, false);
   assert.match(none.check.error, /ANTHROPIC_API_KEY/);
