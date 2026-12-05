@@ -12,6 +12,10 @@ const templateController = require("../controllers/whatsappTemplateController");
 router.get("/sync-status", auth, whatsappChatController.getSyncStatus);
 router.get("/bot-config", auth, whatsappBotController.getBotConfig);
 router.put("/bot-config", auth, whatsappBotController.updateBotConfig);
+// Sales Agent knowledge from the owner's website, and a dry run of the agent (nothing is sent).
+router.post("/bot-config/knowledge/website", auth, whatsappBotController.importWebsite);
+router.delete("/bot-config/knowledge/website/:sourceId", auth, whatsappBotController.removeWebsite);
+router.post("/bot-config/test", auth, whatsappBotController.testAgent);
 router.get("/bot-plans", auth, whatsappBotController.getChatbotPlans);
 router.post("/bot-plans", auth, staffPermission("WA_PLANS"), whatsappBotController.createChatbotPlan);
 router.put("/bot-plans/:planId", auth, staffPermission("WA_PLANS"), whatsappBotController.updateChatbotPlan);

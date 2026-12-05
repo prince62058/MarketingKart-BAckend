@@ -10,6 +10,9 @@ const ChatbotSubscription = require("../models/whatsappChatbotSubscriptionModel"
 const chatbotAccess = require("../services/whatsappChatbotAccess");
 const { whatsappPlanInvoice } = require("../services/serviceInvoiceService");
 const { assertPlanEarns } = require("../services/whatsappChatbotPlanCatalog");
+const salesAgent = require("../services/whatsappSalesAgent");
+const { readWebsite } = require("../modules/adsAgent/adsAgent.website");
+const ai = require("../services/ai/aiGateway");
 
 const isAdminUser = (user) => user?.userType === "ADMIN" || user?.role === "ADMIN" || user?.userType === "STAFF";
 
@@ -62,8 +65,153 @@ const toPublic = (doc) => {
       ? obj.handoffKeywords
       : [...DEFAULT_HANDOFF],
     systemPrompt: obj.systemPrompt || "",
+    knowledge: obj.knowledge || "",
+    knowledgeSources: (obj.knowledgeSources || []).map((p) => ({
+      _id: String(p._id),
+      url: p.url,
+      title: p.title || "",
+      characters: String(p.text || "").length,
+      importedAt: p.importedAt,
+    })),
+    sales: {
+      goal: obj.sales?.goal || "leads",
+      collect: Array.isArray(obj.sales?.collect) ? obj.sales.collect : ["name", "requirement"],
+      handoffHotLeads: obj.sales?.handoffHotLeads !== false,
+      notifyLeads: obj.sales?.notifyLeads !== false,
+    },
     updatedAt: obj.updatedAt,
+    createdAt: obj.createdAt,
   };
+};
+
+const LEAD_FIELDS = whatsappChatbotConfigModel.LEAD_FIELDS;
+
+/** Checks the Sales Agent settings from a PUT body; only the keys sent are changed. */
+function cleanSales(body, current = {}) {
+  const sales = {
+    goal: current.goal || "leads",
+    collect: Array.isArray(current.collect) ? current.collect : ["name", "requirement"],
+    handoffHotLeads: current.handoffHotLeads !== false,
+    notifyLeads: current.notifyLeads !== false,
+  };
+  if (body.goal !== undefined) {
+    if (!["answer", "leads", "sell"].includes(body.goal)) throw Object.assign(new Error("Choose what the agent should do: answer, leads or sell."), { status: 400 });
+    sales.goal = body.goal;
+  }
+  if (body.collect !== undefined) {
+    if (!Array.isArray(body.collect) || body.collect.some((f) => !LEAD_FIELDS.includes(f))) {
+      throw Object.assign(new Error(`Details to collect can be: ${LEAD_FIELDS.join(", ")}.`), { status: 400 });
+    }
+    sales.collect = LEAD_FIELDS.filter((f) => body.collect.includes(f));
+  }
+  if (typeof body.handoffHotLeads === "boolean") sales.handoffHotLeads = body.handoffHotLeads;
+  if (typeof body.notifyLeads === "boolean") sales.notifyLeads = body.notifyLeads;
+  return sales;
+}
+
+// Paid AI calls from the settings screens: keep one customer from running them in a loop.
+const hits = new Map();
+function allow(kind, userId, perHour) {
+  const key = `${kind}:${userId}`;
+  const now = Date.now();
+  const recent = (hits.get(key) || []).filter((at) => now - at < 60 * 60 * 1000);
+  if (recent.length >= perHour) return false;
+  recent.push(now);
+  hits.set(key, recent);
+  return true;
+}
+
+async function configFor(userId) {
+  let config = await whatsappChatbotConfigModel.findOne({ userId });
+  if (!config) {
+    const account = await whatsappAccountModel.findOne({ userId, status: "CONNECTED" });
+    const business = await businessModel.findOne({ userId }).select("_id");
+    config = await whatsappChatbotConfigModel.create(await defaultConfigPayload(userId, business?._id, account));
+  }
+  return config;
+}
+
+const MAX_SOURCES = 5;
+const SOURCE_CHARS = 6000;
+
+/** POST /bot-config/knowledge/website { url }: reads a public page into the agent's knowledge. */
+exports.importWebsite = async (req, res) => {
+  const url = String((req.body || {}).url || "").trim();
+  if (!url || url.length > 300) return res.status(400).json({ success: false, message: "Add the link of a page on your website." });
+  if (!allow("import", req.user._id, 20)) return res.status(429).json({ success: false, message: "You have imported a lot of pages in the last hour. Please try again later." });
+  const config = await configFor(req.user._id);
+  if ((config.knowledgeSources || []).length >= MAX_SOURCES) {
+    return res.status(400).json({ success: false, message: `The agent can keep up to ${MAX_SOURCES} pages. Remove one first.` });
+  }
+  let page;
+  try {
+    page = await readWebsite(url);
+  } catch (error) {
+    return res.status(error.status || 422).json({ success: false, message: error.message });
+  }
+  const text = [page.description, page.text].filter(Boolean).join("\n").slice(0, SOURCE_CHARS);
+  const sources = (config.knowledgeSources || []).filter((p) => p.url !== page.url);
+  sources.push({ url: page.url, title: page.title, text, importedAt: new Date() });
+  config.knowledgeSources = sources;
+  await config.save();
+  const access = await chatbotAccess.presentAccess(await chatbotAccess.findActive(req.user._id));
+  return res.status(200).json({ success: true, message: `Read ${text.length.toLocaleString("en-IN")} characters from ${page.title || page.url}.`, data: { ...toPublic(config), access } });
+};
+
+/** DELETE /bot-config/knowledge/website/:sourceId */
+exports.removeWebsite = async (req, res) => {
+  const config = await whatsappChatbotConfigModel.findOne({ userId: req.user._id });
+  if (!config) return res.status(404).json({ success: false, message: "Not found" });
+  const before = (config.knowledgeSources || []).length;
+  config.knowledgeSources = (config.knowledgeSources || []).filter((p) => String(p._id) !== String(req.params.sourceId));
+  if (config.knowledgeSources.length === before) return res.status(404).json({ success: false, message: "Not found" });
+  await config.save();
+  const access = await chatbotAccess.presentAccess(await chatbotAccess.findActive(req.user._id));
+  return res.status(200).json({ success: true, data: { ...toPublic(config), access } });
+};
+
+/**
+ * POST /bot-config/test { message, history?: [{ role, content }] }: what the agent would answer, with what
+ * it would learn. Nothing is sent, saved or taken from the reply credits; the AI cost is metered.
+ */
+exports.testAgent = async (req, res) => {
+  const body = req.body || {};
+  const message = String(body.message || "").trim();
+  if (!message || message.length > 1000) return res.status(400).json({ success: false, message: "Type a customer message to test (up to 1,000 characters)." });
+  const history = Array.isArray(body.history)
+    ? body.history
+        .slice(-10)
+        .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
+        .map((m) => ({ role: m.role, content: m.content.slice(0, 800) }))
+    : [];
+  if (!ai.available()) return res.status(503).json({ success: false, message: "The AI is not available right now. Please try again later." });
+  if (!allow("test", req.user._id, 40)) return res.status(429).json({ success: false, message: "You have tested the agent a lot in the last hour. Please try again later." });
+  const config = await configFor(req.user._id);
+  const platform = await chatbotAccess.content();
+  const effective = {
+    ...config.toObject(),
+    fallbackMessage: config.fallbackMessage || platform.fallbackMessage,
+    // The app's shared answers are added after the owner's own, without repeating one the owner already has.
+    faqs: [
+      ...(config.faqs || []),
+      ...(platform.faqs || []).filter(
+        (faq) => !(config.faqs || []).some((own) => String(own.question || "").trim().toLowerCase() === String(faq.question || "").trim().toLowerCase())
+      ),
+    ],
+  };
+  try {
+    const out = await salesAgent.reply({
+      config: effective,
+      platform: { systemPrompt: platform.systemPrompt, faqs: platform.faqs },
+      text: message,
+      history,
+      userId: req.user._id,
+      feature: "chatbot_test",
+    });
+    return res.status(200).json({ success: true, data: out });
+  } catch (error) {
+    return res.status(error.status && error.status < 600 ? error.status : 502).json({ success: false, message: error.status ? error.message : "The AI could not answer. Please try again." });
+  }
 };
 
 const defaultConfigPayload = async (userId, businessId, account) => {
@@ -124,8 +272,22 @@ exports.updateBotConfig = async (req, res) => {
     if (typeof body.systemPrompt === "string") updates.systemPrompt = body.systemPrompt.trim().slice(0, 1000);
     if (body.faqs !== undefined) updates.faqs = sanitizeFaqs(body.faqs);
     if (body.handoffKeywords !== undefined) updates.handoffKeywords = sanitizeKeywords(body.handoffKeywords);
+    if (body.knowledge !== undefined) {
+      if (typeof body.knowledge !== "string" || body.knowledge.length > 20000) {
+        return res.status(400).json({ success: false, message: "Keep the knowledge base under 20,000 characters." });
+      }
+      updates.knowledge = body.knowledge.trim();
+    }
 
     let config = await whatsappChatbotConfigModel.findOne({ userId });
+    if (body.sales !== undefined) {
+      if (!body.sales || typeof body.sales !== "object") return res.status(400).json({ success: false, message: "Check the sales settings." });
+      try {
+        updates.sales = cleanSales(body.sales, config?.sales || {});
+      } catch (err) {
+        return res.status(400).json({ success: false, message: err.message });
+      }
+    }
     if (!config) {
       const account = await whatsappAccountModel.findOne({ userId, status: "CONNECTED" });
       const business = await businessModel.findOne({ userId }).select("_id");

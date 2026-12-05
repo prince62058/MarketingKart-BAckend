@@ -31,6 +31,7 @@ const PRICES = {
 // Per-feature defaults: how hard Claude thinks, and the room it gets for thinking plus the answer.
 const FEATURES = {
   chatbot: { effort: "low", headroom: 2000 },
+  chatbot_test: { effort: "low", headroom: 2000 },
   ad_copy: { effort: "medium", headroom: 4000 },
   ad_media: { effort: "medium", headroom: 4000 },
   interests: { effort: "low", headroom: 1500 },
@@ -62,6 +63,8 @@ function providerMode() {
 
 function modelFor(feature) {
   const key = `AI_MODEL_${String(feature).toUpperCase()}`;
+  // A dry run (e.g. chatbot_test) uses the same model as the live feature unless it has its own setting.
+  if (!process.env[key] && /_test$/.test(String(feature))) return modelFor(String(feature).replace(/_test$/, ""));
   return String(process.env[key] || process.env.AI_MODEL || DEFAULT_MODEL).trim();
 }
 

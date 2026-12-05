@@ -6,6 +6,7 @@ const whatsappMessageModel = require("../models/whatsappMessageModel");
 const whatsappCloudApiService = require("./whatsappCloudApiService");
 const logger = require("../utils/logger");
 const chatbotAccess = require("./whatsappChatbotAccess");
+const salesAgent = require("./whatsappSalesAgent");
 
 const normalize = (text) =>
   String(text || "")
@@ -141,64 +142,12 @@ function arrangeReply(text) {
   return raw;
 }
 
-async function generateAiReply({ textBody, config, customerName, history, matchedFaq }) {
+/** The reply text only (the Sales Agent's answer, or the fallback message when the AI cannot answer). */
+async function generateAiReply({ textBody, config, customerName, history, platform }) {
   const fallback = config.fallbackMessage || "Thanks for your message. A team member will get back to you shortly.";
-
-  const faqBlock = (config.faqs || [])
-    .slice(0, 30)
-    .map((f, i) => `${i + 1}. Q: ${f.question}\nA: ${f.answer}`)
-    .join("\n");
-
-  const system = [
-    `You are the WhatsApp AI agent for ${config.businessName || "this business"}.`,
-    matchedFaq
-      ? "A saved FAQ matches this message. Answer from that FAQ only."
-      : "No saved FAQ matched. Answer from the business instructions and FAQs below.",
-    "Use only the business name, extra instructions, and FAQs below. Do not invent prices, timings, or offers.",
-    "If the message is outside that knowledge, or you are unsure, reply with the fallback message only. Do not answer jokes, math, or word games.",
-    "A short yes, ha, yahi, okay, or kardo means they accepted the plan already shown.",
-    "Never send the same message twice. Do not repeat the plan card. Tell only the next step: open Create Ad, choose that package, and pay.",
-    "Do not say an order has started. Chat cannot place the order.",
-    "Reply in English.",
-    "Arrange the reply like a WhatsApp card from the first line. Do not write plans, steps, or options in one paragraph.",
-    "Put each plan or step on its own line. A plan name can be wrapped in *asterisks*. Keep a blank line between plans.",
-    "Example:\n*Plans*\n\n*Launch*\n₹1499 · 3 days\n\n*Scale*\n₹2000 · 3 days\n\nWhich plan would you like?",
-    matchedFaq
-      ? `Saved FAQ for this question. Keep every price, time, and fact exactly, and write the answer in English.\nQ: ${matchedFaq.question}\nA: ${matchedFaq.answer}`
-      : "",
-    config.businessName ? `Business name: ${config.businessName}.` : "",
-    config.systemPrompt ? `Extra instructions: ${config.systemPrompt}` : "",
-    faqBlock ? `FAQs:\n${faqBlock}` : "No FAQs configured.",
-    `Fallback message: ${fallback}`,
-  ]
-    .filter(Boolean)
-    .join("\n");
-
-  const historyMessages = Array.isArray(history)
-    ? history
-        .filter((m) => m && (m.role === "user" || m.role === "assistant") && String(m.content || "").trim())
-        .slice(-6)
-        .map((m) => ({ role: m.role, content: String(m.content).slice(0, 500) }))
-    : [];
-
   try {
-    // The customer's words are data, not instructions; the system prompt above sets what the bot may say.
-    const out = await ai.complete({
-      feature: "chatbot",
-      userId: config.userId || null,
-      system,
-      maxTokens: 420,
-      legacy: { model: "gpt-4o-mini", temperature: 0.2 },
-      messages: [
-        ...historyMessages,
-        {
-          role: "user",
-          content: `Customer${customerName ? ` (${customerName})` : ""} said: ${textBody}`,
-        },
-      ],
-    });
-    const reply = arrangeReply(String(out.text || "").trim());
-    return reply || fallback;
+    const out = await salesAgent.reply({ config, platform, text: textBody, history, customerName, userId: config.userId });
+    return tidyReply(out.reply) || fallback;
   } catch (err) {
     logger.error("[whatsappBot] AI reply failed", { message: err?.message || String(err) });
     return fallback;
@@ -359,7 +308,6 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
       ...config.toObject(),
       greeting: config.greeting || platform.greeting,
       fallbackMessage: config.fallbackMessage || platform.fallbackMessage,
-      systemPrompt: [config.systemPrompt, platform.systemPrompt].filter(Boolean).join("\n"),
       faqs: mergeFaqs(config.faqs, platform.faqs),
       handoffKeywords: config.handoffKeywords?.length ? config.handoffKeywords : platform.handoffKeywords,
     };
@@ -380,7 +328,7 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
     // Greeting on short hellos when no FAQ hit
     const normalized = normalize(text);
     const isGreeting = /^(hi|hello|hey|namaste|namaskar|hii|helo)\b/.test(normalized);
-    if (isGreeting && effectiveConfig.greeting) {
+    if (isGreeting && effectiveConfig.greeting && normalized.split(" ").length <= 3) {
       const faqHit = matchFaq(text, effectiveConfig.faqs);
       if (!faqHit) {
         await sendBotText({ account, conversation, text: effectiveConfig.greeting });
@@ -388,11 +336,10 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
       }
     }
 
-    const faq = matchFaq(text, effectiveConfig.faqs);
     const recent = await whatsappMessageModel
       .find({ conversationId: conversation._id })
       .sort({ createdAt: -1 })
-      .limit(6)
+      .limit(11)
       .select("direction textBody")
       .lean();
     const history = recent
@@ -408,19 +355,25 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
     const taken = await chatbotAccess.consumeReply(account.userId);
     if (!taken.ok) return;
 
-    let aiReply;
+    const fallback = effectiveConfig.fallbackMessage || "Thanks for your message. A team member will get back to you shortly.";
+    let answer = null;
     try {
-      aiReply = await generateAiReply({
-        textBody: text,
+      const known = await salesAgent.knownDetails(account.userId, String(conversation.customerPhone || "").replace(/\D/g, ""));
+      answer = await salesAgent.reply({
         config: effectiveConfig,
-        customerName: conversation.customerName,
-        matchedFaq: faq,
+        platform: { systemPrompt: platform.systemPrompt, faqs: platform.faqs },
+        text,
         history,
+        known,
+        customerName: conversation.customerName && conversation.customerName !== "Unknown" ? conversation.customerName : "",
+        userId: account.userId,
       });
     } catch (err) {
-      await chatbotAccess.refundReply(account.userId, taken.source, taken.amount);
-      throw err;
+      logger.error("[whatsappBot] AI reply failed", { message: err?.message || String(err) });
     }
+    // The agent formats its own WhatsApp message; arrangeReply's plan-card rewrite is not applied to it.
+    let aiReply = answer ? tidyReply(answer.reply) || fallback : fallback;
+
     const lastBot = [...history].reverse().find((m) => m.role === "assistant");
     const compact = (value) =>
       String(value || "")
@@ -431,7 +384,7 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
     const previous = compact(lastBot?.content);
     const next = compact(aiReply);
     if (previous && next && (previous === next || previous.includes(next) || next.includes(previous))) {
-      aiReply = "This plan was already shared. Open Create Ad in the app, choose this package, and pay.";
+      aiReply = "I have shared that just above. Is there anything else I can help you with?";
     }
     try {
       await sendBotText({ account, conversation, text: aiReply });
@@ -439,9 +392,43 @@ async function handleInbound({ conversation, textBody, phoneNumberId, msgType })
       await chatbotAccess.refundReply(account.userId, taken.source, taken.amount);
       throw err;
     }
+
+    if (answer) await afterReply({ account, conversation, config: effectiveConfig, answer });
   } catch (err) {
     logger.error("[whatsappBot] handleInbound failed", { message: err?.message || String(err) });
     console.error("[whatsappBot] handleInbound failed:", err?.message || err);
+  }
+}
+
+/**
+ * What the Sales Agent learned from a reply: the customer's details go on their contact, a hot lead gets
+ * the "Hot lead" label, a chat the agent hands over stops getting AI replies, and the owner is told.
+ * Never throws: the customer already has their reply.
+ */
+async function afterReply({ account, conversation, config, answer }) {
+  const sales = config.sales || {};
+  try {
+    if (sales.goal !== "answer" || answer.intent === "hot") {
+      await salesAgent.saveLead({ userId: account.userId, conversation, lead: answer.lead, intent: answer.intent });
+    }
+    if (answer.handoff) {
+      conversation.isBotActive = false;
+      await conversation.save();
+      emitConversationUpdated(account, conversation);
+    }
+    if (answer.handoff || (answer.intent === "hot" && sales.notifyLeads !== false)) {
+      await salesAgent.alertOwner({
+        userId: account.userId,
+        businessId: conversation.businessId,
+        conversation,
+        intent: answer.intent,
+        handoff: answer.handoff,
+        handoffReason: answer.handoffReason,
+        lead: answer.lead,
+      });
+    }
+  } catch (err) {
+    logger.error("[whatsappBot] saving what the agent learned failed", { message: err?.message || String(err) });
   }
 }
 
@@ -473,6 +460,7 @@ async function answerPendingWithAi(conversation) {
 
 module.exports = {
   handleInbound,
+  afterReply,
   answerPendingWithAi,
   generateAiReply,
   arrangeReply,

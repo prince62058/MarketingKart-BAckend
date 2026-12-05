@@ -9,6 +9,20 @@ const faqSchema = new mongoose.Schema(
   { _id: true }
 );
 
+// A web page the owner imported into the agent's knowledge (the text is read once, at import).
+const knowledgeSourceSchema = new mongoose.Schema(
+  {
+    url: { type: String, required: true, trim: true },
+    title: { type: String, default: "", trim: true },
+    text: { type: String, default: "" },
+    importedAt: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+
+// What the customer details the Sales Agent may ask for, in the order it asks.
+const LEAD_FIELDS = ["name", "requirement", "city", "email", "budget", "preferredTime"];
+
 const DEFAULT_HANDOFF = [
   "human",
   "agent",
@@ -67,10 +81,29 @@ const whatsappChatbotConfigSchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    // Sales Agent: what the business sells, its prices, timings and policies, in the owner's words.
+    knowledge: {
+      type: String,
+      default: "",
+      maxlength: 20000,
+    },
+    knowledgeSources: {
+      type: [knowledgeSourceSchema],
+      default: [],
+    },
+    sales: {
+      // answer: only answer questions. leads: also collect the customer's details. sell: also guide to buy or book.
+      goal: { type: String, enum: ["answer", "leads", "sell"], default: "leads" },
+      collect: { type: [String], enum: LEAD_FIELDS, default: () => ["name", "requirement"] },
+      // A ready-to-buy customer is handed to a person, who closes the sale.
+      handoffHotLeads: { type: Boolean, default: true },
+      notifyLeads: { type: Boolean, default: true },
+    },
   },
   { timestamps: true }
 );
 
 whatsappChatbotConfigSchema.statics.DEFAULT_HANDOFF = DEFAULT_HANDOFF;
+whatsappChatbotConfigSchema.statics.LEAD_FIELDS = LEAD_FIELDS;
 
 module.exports = mongoose.model("whatsappChatbotConfig", whatsappChatbotConfigSchema);
