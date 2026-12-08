@@ -7,6 +7,14 @@ const axios = require("axios");
 const { cleanText, previewText, isGenericLabel } = require("../services/whatsappChatFormat");
 const whatsappBotService = require("../services/whatsappBotService");
 const chatbotAccess = require("../services/whatsappChatbotAccess");
+const teamService = require("../services/whatsappTeamService");
+const whatsappAgentModel = require("../models/whatsappAgentModel");
+
+// Who typed an inbox reply: the teammate's seat name, or the owner.
+const sentByOf = (req) => ({
+  userId: (req.authUser || req.user)._id,
+  name: req.agent ? req.agent.name : (req.user.name || "Owner"),
+});
 
 const escapeRegex = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const publicBase = () => (process.env.PUBLIC_API_URL || "https://api.marketingkart.in").replace(/\/$/, "");
@@ -63,8 +71,9 @@ exports.getConversations = async (req, res) => {
     const userBusinesses = await businessModel.find({ userId: req.user._id }).select("_id");
     const businessIds = userBusinesses.map((b) => b._id);
 
-    // Filter conversations by user's businesses
-    const query = { businessId: { $in: businessIds } };
+    // Filter conversations by user's businesses, then by who is answering them (a teammate sees
+    // only the chats their seat allows; ?assigned=mine|unassigned|<seat id> narrows the list).
+    const query = { businessId: { $in: businessIds }, ...teamService.listFilter(req, req.query.assigned) };
 
     if (search) {
       const pattern = new RegExp(escapeRegex(String(search).slice(0, 60)), "i");
@@ -80,8 +89,12 @@ exports.getConversations = async (req, res) => {
     const total = await whatsappConversationModel.countDocuments(query);
 
     const botAllowed = await chatbotAccess.allowsBot(req.user._id);
+    const assignees = conversations.some((c) => c.assignedTo)
+      ? new Map((await whatsappAgentModel.find({ ownerId: req.user._id }).select("name").lean()).map((a) => [String(a._id), a.name]))
+      : new Map();
     const mappedConversations = conversations.map((c) => {
       const obj = c.toObject ? c.toObject() : { ...c };
+      obj.assignedName = obj.assignedTo ? assignees.get(String(obj.assignedTo)) || null : null;
       obj.contactPhone = obj.customerPhone;
       obj.contactName = obj.customerName && obj.customerName !== "Unknown" ? obj.customerName : obj.customerPhone;
       obj.lastMessage = previewText(obj.lastMessage);
@@ -394,6 +407,7 @@ exports.sendChatMessage = async (req, res) => {
       textBody: previewText,
       metaMessageId: wamid,
       status: "SENT",
+      sentBy: sentByOf(req),
       sentAt: new Date()
     });
 
@@ -428,6 +442,7 @@ exports.sendChatMessage = async (req, res) => {
       mediaType: message.mediaType,
       direction: "OUTBOUND",
       senderType: "USER",
+      sentBy: message.sentBy,
       type: msgType,
       messageType: isMedia ? (mediaType || "IMAGE").toUpperCase() : "TEXT",
       status: "SENT",

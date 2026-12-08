@@ -52,6 +52,11 @@ const whatsappMessageSchema = new mongoose.Schema(
       default: "",
     },
     source: String,
+    // Who typed an inbox reply: the owner or a teammate seat, shown on the bubble.
+    sentBy: {
+      userId: { type: mongoose.Schema.Types.ObjectId, ref: "userModel" },
+      name: String,
+    },
     mediaId: String,
     mediaUrl: {
       type: String,

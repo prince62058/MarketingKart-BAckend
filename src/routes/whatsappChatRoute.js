@@ -37,4 +37,22 @@ router.get("/conversations/:conversationId/conversion", auth, whatsappConversion
 router.post("/conversations/:conversationId/conversion", auth, whatsappConversionController.markConversion);
 router.post("/upload-media", auth, uploadWhatsAppMedia.single("media"), templateController.uploadMedia);
 
+// Team inbox: teammate seats, the accounts I am a teammate on, and who answers a chat.
+const team = require("../services/whatsappTeamService");
+const teamHandle = (fn, status = 200) => async (req, res) => {
+  try {
+    res.status(status).json({ success: true, data: await fn(req) });
+  } catch (error) {
+    if (error instanceof team.TeamError) return res.status(error.status).json({ success: false, message: error.message });
+    console.error("[whatsapp team]", error.message);
+    res.status(500).json({ success: false, message: "Something went wrong. Try again." });
+  }
+};
+router.get("/team/me", auth, teamHandle((req) => team.mine(req)));
+router.get("/team", auth, teamHandle((req) => team.list(req)));
+router.post("/team", auth, teamHandle((req) => team.add(req), 201));
+router.put("/team/:agentId", auth, teamHandle((req) => team.update(req, req.params.agentId)));
+router.delete("/team/:agentId", auth, teamHandle((req) => team.remove(req, req.params.agentId)));
+router.put("/conversations/:conversationId/assign", auth, teamHandle((req) => team.assign(req, req.params.conversationId)));
+
 module.exports = router;

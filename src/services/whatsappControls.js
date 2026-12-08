@@ -256,6 +256,10 @@ async function guard(req, res, next) {
   let userId;
   try { userId = decodeAuthToken(token)?.userId; } catch (_) { userId = null; }
   if (!userId) return next();
+  // A teammate working in an owner's inbox is held to the owner's suspension and switched-off
+  // features. authUser then checks that the teammate really has a seat on that account.
+  const actingFor = req.get("x-mk-account");
+  if (actingFor && mongoose.isValidObjectId(actingFor)) userId = actingFor;
   try {
     if (await isAdminUser(userId)) return next();
     const mine = await effective(userId);

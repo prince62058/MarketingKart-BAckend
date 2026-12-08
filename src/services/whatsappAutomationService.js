@@ -192,7 +192,7 @@ async function importMany(userId, path, rows) {
 }
 
 /** Sends a suggested reply, as built (buttons, media, ...), into one of your chats from the inbox. */
-async function sendQuickReply(userId, id, conversationId) {
+async function sendQuickReply(userId, id, conversationId, sentBy = null) {
   if (!isId(id)) throw new AutomationError(404, "Suggested reply not found.");
   if (!isId(conversationId)) throw new AutomationError(404, "Chat not found.");
   const rule = await Automation.findOne({ _id: id, userId, kind: "quickReply" }).lean();
@@ -212,6 +212,9 @@ async function sendQuickReply(userId, id, conversationId) {
     throw new AutomationError(502, msg);
   }
   await Automation.updateOne({ _id: rule._id }, { $inc: { sends: 1 }, $set: { lastSentAt: new Date() } });
+  if (sentBy && sent.length) {
+    await require("../models/whatsappMessageModel").updateMany({ _id: { $in: sent.map((m) => m._id) } }, { $set: { sentBy } });
+  }
   return { messages: sent.map((m) => ({ _id: String(m._id), type: m.type, textBody: m.textBody, mediaUrl: m.mediaUrl || null, createdAt: m.createdAt })) };
 }
 

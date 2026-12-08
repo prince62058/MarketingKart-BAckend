@@ -73,6 +73,11 @@ exports.authUser = async (req, res, next) => {
     // Route middleware such as userMid swaps req.user for the account named in the URL, so the
     // caller stays available here for ownership checks.
     req.authUser = user;
+    // A teammate working in an owner's inbox (x-mk-account header): only inbox routes, as the owner.
+    if (req.headers["x-mk-account"]) {
+      const refused = await require("./agentAccess").actAsOwner(req, user);
+      if (refused) return res.status(refused.status).json({ success: false, code: refused.code, message: refused.message });
+    }
     next();
   } catch (error) {
     return res

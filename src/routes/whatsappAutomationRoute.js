@@ -17,7 +17,10 @@ const handle = (fn, status = 200) => async (req, res) => {
   }
 };
 
-router.post("/whatsapp/quick-replies/:id/send", authUser, handle((req) => svc.sendQuickReply(req.user._id, req.params.id, req.body?.conversationId)));
+router.post("/whatsapp/quick-replies/:id/send", authUser, handle((req) => svc.sendQuickReply(req.user._id, req.params.id, req.body?.conversationId, {
+  userId: (req.authUser || req.user)._id,
+  name: req.agent ? req.agent.name : (req.user.name || "Owner"),
+})));
 
 for (const path of Object.keys(svc.KINDS)) {
   router.get(`/whatsapp/${path}`, authUser, handle((req) => svc.list(req.user._id, path)));
