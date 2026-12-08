@@ -47,7 +47,7 @@ exports.saveReelSample = async (req, res) => {
   const video = req.files?.video?.[0]?.location;
   const thumbnail = req.files?.thumbnail?.[0]?.location;
   const title = typeof req.body.title === "string" ? req.body.title.trim().slice(0, 60) : "";
-  const update = { kind };
+  const update = {};
   if (video) update.video = video;
   if (thumbnail) update.thumbnail = thumbnail;
   if (title) update.title = title;
@@ -56,9 +56,12 @@ exports.saveReelSample = async (req, res) => {
     return res.status(400).json({ success: false, message: "Add a title or upload a vertical reel." });
   }
 
+  // A path may appear in $set or $setOnInsert, never both: MongoDB refuses the whole update.
+  const onInsert = { kind, slot };
+  if (!title) onInsert.title = `Sample ${slot}`;
   const saved = await reelSampleModel.findOneAndUpdate(
     { kind, slot },
-    { $set: update, $setOnInsert: { kind, slot, title: title || `Sample ${slot}` } },
+    { $set: update, $setOnInsert: onInsert },
     { new: true, upsert: true }
   );
 
