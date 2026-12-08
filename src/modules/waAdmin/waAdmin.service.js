@@ -27,6 +27,9 @@ const controls = require("../../services/whatsappControls");
 const sendGuard = require("../../services/whatsappSendGuard");
 const axios = require("axios");
 const contract = require("../../services/developerContract");
+// The public-API rate the API really enforces (developerContract.rateLimit): a super admin's
+// per-customer limit, else the customer's API package, else the default.
+const enforcedApiPerMinute = (limits, pkg) => (limits.apiPerMinute.source === "customer" ? limits.apiPerMinute.value : pkg?.requestsPerMinute ?? limits.apiPerMinute.value ?? 60);
 
 const DAY = 24 * 60 * 60 * 1000;
 const CREDIT_FIELDS = { MARKETING: "marketingCredits", UTILITY: "utilityCredits", AUTHENTICATION: "authenticationCredits", SERVICE: "serviceCredits" };
@@ -588,10 +591,11 @@ async function numbers(query = {}) {
   const tierMap = new Map(tierRows.map((r) => [r._id, r.n]));
   const ctrlMap = new Map(ctrlRows.map((c) => [String(c.userId), c]));
   const limitsByUser = new Map(await Promise.all(docs.map(async (d) => [String(d.userId), await controls.limitsFor(d.userId)])));
+  const packages = new Map((await require("../../models/developerContractModel").find({ userId: { $in: docs.map((d) => d.userId) } }).select("userId requestsPerMinute").lean()).map((c) => [String(c.userId), c]));
   const rows = docs.map((d) => ({
     blocked: Boolean(ctrlMap.get(String(d.userId))?.numberBlocked), suspended: Boolean(ctrlMap.get(String(d.userId))?.suspended),
     sentToday: todayMap.get(d.phoneNumberId) || 0, dailyLimit: limitsByUser.get(String(d.userId)).dailyMessages.value,
-    apiPerMinute: limitsByUser.get(String(d.userId)).apiPerMinute.value,
+    apiPerMinute: enforcedApiPerMinute(limitsByUser.get(String(d.userId)), packages.get(String(d.userId))),
     tier: { limit: tierLimit(d.messagingLimit), used24h: tierMap.get(d.phoneNumberId) || 0 },
     userId: String(d.userId), user: personOf(owners.get(String(d.userId))), phoneNumber: d.phoneNumber, verifiedName: d.verifiedName, businessName: d.businessName,
     status: d.status, qualityRating: d.qualityRating || null, qualityEvent: d.qualityEvent || null, messagingLimit: d.messagingLimit || null,
@@ -695,7 +699,7 @@ async function numberDetail(userId) {
       sentThisMonth: await Message.countDocuments({ phoneNumberId: pn, direction: "OUTBOUND", createdAt: { $gte: sendGuard.monthStart() } }),
       monthlyLimit: limits.monthlyMessages.value,
       tier: { name: account.messagingLimit || null, limit: tierLimit(account.messagingLimit), used24h: uniq24h },
-      api: { perMinuteLimit: limits.apiPerMinute.value, packagePerMinute: pkg?.requestsPerMinute ?? null, thisMinute: apiWindow?.requests || 0, callsToday, activeKeys: keys, package: pkg || null },
+      api: { perMinuteLimit: enforcedApiPerMinute(limits, pkg), packagePerMinute: pkg?.requestsPerMinute ?? null, thisMinute: apiWindow?.requests || 0, callsToday, activeKeys: keys, package: pkg || null },
     },
     perDay: [...series.values()],
     templates: Object.fromEntries(templates.map((r) => [r._id || "UNKNOWN", r.count])),

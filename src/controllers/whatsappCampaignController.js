@@ -135,12 +135,16 @@ exports.createCampaign = async (req, res) => {
 
 exports.getAllCampaigns = async (req, res) => {
   try {
-    const { page = 1, status = "", businessId, search = "" } = req.query;
+    const { page = 1, status = "", businessId, search = "", userId = "" } = req.query;
+    const isAdmin = req.user.userType === "ADMIN";
+    if (isAdmin && userId && !/^[a-f0-9]{24}$/i.test(String(userId))) {
+      return res.status(400).json({ success: false, message: "userId is not valid" });
+    }
     const result = await whatsappCampaignService.getAllCampaigns({
-      page: parseInt(page),
+      page: parseInt(page) || 1,
       status,
       businessId,
-      createdBy: req.user.userType === "ADMIN" ? null : req.user._id,
+      createdBy: isAdmin ? (userId || null) : req.user._id,
       search,
     });
     return res.status(200).json({ success: true, ...result });

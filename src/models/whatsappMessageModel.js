@@ -52,6 +52,8 @@ const whatsappMessageSchema = new mongoose.Schema(
       default: "",
     },
     source: String,
+    // The template a TEMPLATE message used (campaigns, drips, API), shown and searched in admin.
+    templateName: { type: String, default: "" },
     // Who typed an inbox reply: the owner or a teammate seat, shown on the bubble.
     sentBy: {
       userId: { type: mongoose.Schema.Types.ObjectId, ref: "userModel" },
@@ -115,5 +117,8 @@ whatsappMessageSchema.index({ metaMessageId: 1 }, { sparse: true });
 whatsappMessageSchema.index({ status: 1 });
 whatsappMessageSchema.index({ to: 1 });
 whatsappMessageSchema.index({ phoneNumberId: 1, to: 1, direction: 1, createdAt: -1 });
+whatsappMessageSchema.index({ createdAt: -1 });
+whatsappMessageSchema.index({ phoneNumberId: 1, createdAt: -1 });
+whatsappMessageSchema.index({ status: 1, createdAt: -1 });
 
 module.exports = mongoose.model("whatsappMessage", whatsappMessageSchema);

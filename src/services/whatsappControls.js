@@ -14,7 +14,7 @@ const FEATURES = [
   { key: "inbox", label: "Inbox", group: "Messaging", paths: ["/chat"], api: ["/whatsapp/chat/conversations", "/whatsapp/chat/upload-media", "/whatsapp/conversations"] },
   { key: "quickSend", label: "Single Send", group: "Messaging", paths: ["/quick-send"], api: [] },
   { key: "templates", label: "Templates", group: "Messaging", paths: ["/templates"], api: ["/whatsapp/templates"] },
-  { key: "campaigns", label: "Campaigns", group: "Messaging", paths: ["/campaigns"], api: ["/whatsapp/campaigns"], hint: "Single Send also uses campaigns" },
+  { key: "campaigns", label: "Campaigns", group: "Messaging", paths: ["/campaigns"], api: ["/whatsapp/campaigns", "/whatsapp/send-campaign"], hint: "Single Send also uses campaigns" },
   { key: "contacts", label: "Contacts", group: "Audience", paths: ["/contacts"], api: ["/whatsapp/contacts", "/whatsapp/contact-groups", "/whatsapp/contact-fields"] },
   { key: "labels", label: "Labels", group: "Audience", paths: ["/label"], api: ["/whatsapp/labels"] },
   { key: "linkQr", label: "Link & QR", group: "Audience", paths: ["/link-qr"], api: ["/whatsapp/links"] },
