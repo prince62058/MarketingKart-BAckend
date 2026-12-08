@@ -994,6 +994,19 @@ async function settleRazorpayOrder(studio, order, paymentId) {
   if (payment.status !== "captured" || payment.amount_refunded) {
     throw httpError(402, "This payment was not completed. If money was deducted, your bank will return it.");
   }
+  // One payment pays for one thing across products: record it, so no wallet can credit it again.
+  // A claim already made for this same order (the app and the webhook racing) is ours.
+  const { Claim, claimPayment, ensureCollection } = require("../../helpers/paymentClaim");
+  await ensureCollection().catch(() => {});
+  try {
+    await claimPayment({ paymentId, orderId: order.razorpayOrderId, userId: studio.userId, purpose: "ai_video" });
+  } catch (error) {
+    if (error.status !== 400) throw error;
+    const mine = await Claim.findOne({ paymentId: String(paymentId) }).lean();
+    if (!mine || mine.purpose !== "ai_video" || mine.orderId !== String(order.razorpayOrderId)) {
+      throw httpError(409, "This Razorpay payment has already been used.");
+    }
+  }
 
   const granted = await grantOrder(studio, order, {
     fromStatus: "pending_payment",

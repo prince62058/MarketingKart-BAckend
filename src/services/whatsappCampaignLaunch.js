@@ -53,6 +53,13 @@ async function launchCampaign({ user, name, templateId, businessId = null, varia
         { code: "META_TEST_NUMBER" });
     }
 
+    // A campaign can only be filed under the sender's own business (it decides whose inbox the
+    // replies land in).
+    if (businessId && user.userType !== "ADMIN") {
+      const ok = /^[a-f0-9]{24}$/i.test(String(businessId)) && (await require("../models/businessModel").exists({ _id: businessId, userId: user._id }));
+      if (!ok) throw new LaunchError(403, "That business is not yours.");
+    }
+
     const template = await whatsappTemplateService.getTemplateById(templateId);
     if (!template) throw new LaunchError(404, "Template not found");
 
@@ -172,13 +179,31 @@ async function launchCampaign({ user, name, templateId, businessId = null, varia
     campaignStarted = true;
 
     // Enqueue all messages
-    const enqueuedCount = await whatsappCampaignService.enqueueCampaignMessages(campaign, contacts, template, {
-      startAt,
-      ratePerMinute,
-      billingSources: hold ? hold.sources : [],
-      sellPaise: hold ? hold.sellPaise : 0,
-      billCategory,
-    });
+    let enqueuedCount;
+    try {
+      enqueuedCount = await whatsappCampaignService.enqueueCampaignMessages(campaign, contacts, template, {
+        startAt,
+        ratePerMinute,
+        billingSources: hold ? hold.sources : [],
+        sellPaise: hold ? hold.sellPaise : 0,
+        billCategory,
+      });
+    } catch (enqueueError) {
+      console.error("[Campaign] enqueue failed:", enqueueError.message);
+      const saved = await require("../models/whatsappMessageModel").countDocuments({ campaignId: campaign._id });
+      if (!saved) {
+        // Nothing was saved, so nothing carries the hold: give it back and close the campaign.
+        if (hold) await whatsappBilling.releaseHold(hold).catch(() => {});
+        await whatsappCampaignModel.updateOne({ _id: campaign._id }, { $set: { status: "FAILED" } });
+      } else {
+        // The messages (and their holds) are saved but not queued: Resume queues them later,
+        // and deleting the campaign refunds them.
+        await whatsappCampaignModel.updateOne({ _id: campaign._id }, { $set: { status: "PAUSED" } });
+      }
+      throw new LaunchError(503, saved
+        ? "The campaign is saved but could not start. Press Resume on it in a minute."
+        : "Sending is busy right now. Nothing was charged; please try again in a minute.");
+    }
 
     return { campaign, enqueuedCount, skippedOptedOut };
   } catch (error) {

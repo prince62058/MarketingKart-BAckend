@@ -140,6 +140,12 @@ const createTransactions = async (req, res) => {
         throw new Error("Payment not confirmed by Razorpay");
       }
       const { assertOrderOwner, claimPayment } = require("../helpers/paymentClaim");
+      // An AI video order is paid for credits there, never for a wallet.
+      if (verifiedOrder.notes?.studio) throw new Error("This payment was for something else");
+      // A payment already credited to the WhatsApp wallet (before payment claims existed) is spent.
+      if (await require("../models/whatsappTransactionModel").exists({ transactionId: paymentId, mode: "RAZORPAY" })) {
+        throw new Error("This Razorpay payment has already been processed");
+      }
       assertOrderOwner(verifiedOrder, req.user._id);
       await claimPayment({ paymentId, orderId, userId: req.user._id, purpose: "wallet" }, session);
       roundedAmount = parseFloat((verifiedOrder.amount_paid / 100).toFixed(2));

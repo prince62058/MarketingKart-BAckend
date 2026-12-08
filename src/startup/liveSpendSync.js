@@ -178,9 +178,18 @@ async function syncCampaignsSpend({ businessId = null, statuses = null } = {}) {
   const campaigns = await internalCampiagnModel
     .find(filter)
     .select(
-      "title mainAdId spendAmount AddAmountInsights status businessId totalReach totalImpression totalClicks totalLeads totalFirstReplies dailyBudget totalBudget",
+      "title mainAdId spendAmount AddAmountInsights status businessId totalReach totalImpression totalClicks totalLeads totalFirstReplies dailyBudget totalBudget endDate",
     )
     .lean();
+  // The background job keeps reading a finished campaign for a week after its end date (late
+  // spend still settles), then stops: polling every old campaign forever hits Meta's rate limits.
+  if (!businessId && !(statuses && statuses.length)) {
+    const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
+    for (let i = campaigns.length - 1; i >= 0; i -= 1) {
+      const ended = Date.parse(campaigns[i].endDate || "");
+      if (campaigns[i].status === "COMPLETED" && Number.isFinite(ended) && ended < weekAgo) campaigns.splice(i, 1);
+    }
+  }
 
   let updated = 0;
   let totalSpend = 0;
@@ -232,10 +241,14 @@ function startLiveSpendSync(intervalMs = DEFAULT_INTERVAL_MS) {
     );
   }, 3000);
 
+  // A run that takes longer than the interval is not started again on top of itself.
+  let running = false;
   setInterval(() => {
-    syncLiveSpendOnce().catch((e) =>
-      console.error("[liveSpendSync] error", e.message),
-    );
+    if (running) return;
+    running = true;
+    syncLiveSpendOnce()
+      .catch((e) => console.error("[liveSpendSync] error", e.message))
+      .finally(() => { running = false; });
   }, intervalMs);
 }
 

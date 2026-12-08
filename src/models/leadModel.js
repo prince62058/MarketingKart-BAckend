@@ -60,5 +60,7 @@ leadModel.index({ createdAt: -1 });
 leadModel.index({ businessId: 1 });
 leadModel.index({ internalCampiagnId: 1 });
 leadModel.index({ userId: 1 });
+// The lead webhook and the hourly lead sync look leads up by Meta's leadgen id.
+leadModel.index({ leadgenId: 1 });
 
 module.exports = mongoose.model("leadModel", leadModel);

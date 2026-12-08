@@ -145,6 +145,7 @@ exports.getAllCampaigns = async (req, res) => {
       status,
       businessId,
       createdBy: isAdmin ? (userId || null) : req.user._id,
+      limit: req.query.limit,
       search,
     });
     return res.status(200).json({ success: true, ...result });
@@ -255,6 +256,9 @@ exports.pauseCampaign = async (req, res) => {
     if (campaign.createdBy.toString() !== req.user._id.toString()) {
       return res.status(403).json({ success: false, message: "Not authorized to pause this campaign" });
     }
+    if (!["QUEUED", "SCHEDULED", "RUNNING"].includes(campaign.status)) {
+      return res.status(400).json({ success: false, message: `A ${String(campaign.status || "").toLowerCase()} campaign cannot be paused.` });
+    }
 
     campaign.status = "PAUSED";
     await campaign.save();
@@ -273,8 +277,12 @@ exports.resumeCampaign = async (req, res) => {
     if (campaign.createdBy.toString() !== req.user._id.toString()) {
       return res.status(403).json({ success: false, message: "Not authorized to resume this campaign" });
     }
+    // Only a paused campaign resumes; resuming a running one would queue its messages again.
+    if (campaign.status !== "PAUSED") {
+      return res.status(400).json({ success: false, message: "Only a paused campaign can be resumed." });
+    }
 
-    campaign.status = "QUEUED";
+    campaign.status = campaign.scheduledAt && new Date(campaign.scheduledAt).getTime() > Date.now() ? "SCHEDULED" : "QUEUED";
     await campaign.save();
 
     const requeuedCount = await whatsappCampaignService.requeueQueuedMessages(campaign._id);

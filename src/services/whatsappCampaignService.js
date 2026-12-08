@@ -449,15 +449,15 @@ const createCampaign = async (data) => {
   return await whatsappCampaignModel.create(data);
 };
 
-const getAllCampaigns = async ({ page = 1, status = "", businessId, createdBy, search = "" }) => {
+const getAllCampaigns = async ({ page = 1, status = "", businessId, createdBy, search = "", limit: wanted = 20 }) => {
   const query = {};
   if (status) query.status = status;
   if (businessId) query.businessId = businessId;
   if (createdBy) query.createdBy = createdBy;
   if (search) query.name = { $regex: require("../helpers/escapeRegex")(search), $options: "i" };
 
-  const limit = 20;
-  const skip = (page - 1) * limit;
+  const limit = Math.min(200, Math.max(1, parseInt(wanted, 10) || 20));
+  const skip = (Math.max(1, page) - 1) * limit;
 
   const [data, total] = await Promise.all([
     whatsappCampaignModel
@@ -595,17 +595,17 @@ const getCampaignReport = async (campaignId, page = 1, access = {}) => {
 const getOverallStats = async ({ businessId, createdBy, isAdmin = false } = {}) => {
   const businessModel = require("../models/businessModel");
 
-  let targetBizIds = [];
-  if (businessId && mongoose.Types.ObjectId.isValid(businessId)) {
-    targetBizIds.push(new mongoose.Types.ObjectId(businessId));
-  } else if (businessId) {
-    targetBizIds.push(businessId);
-  }
-
   const userObjId =
     createdBy && mongoose.Types.ObjectId.isValid(createdBy)
       ? new mongoose.Types.ObjectId(createdBy)
       : createdBy;
+
+  let targetBizIds = [];
+  if (businessId && mongoose.Types.ObjectId.isValid(businessId)) {
+    // A customer only counts their own business; someone else's id is ignored.
+    const own = isAdmin || (userObjId && (await businessModel.exists({ _id: businessId, userId: userObjId })));
+    if (own) targetBizIds.push(new mongoose.Types.ObjectId(businessId));
+  }
 
   if (targetBizIds.length === 0 && userObjId && !isAdmin) {
     const userBusinesses = await businessModel
@@ -754,7 +754,11 @@ const requeueQueuedMessages = async (campaignId) => {
 
   if (queuedMessages.length === 0) return 0;
 
-  const jobs = queuedMessages.map((msg) => ({
+  // Same pacing as the first send: the campaign's rate, from its start time if that is still ahead.
+  // A message whose original job is still waiting is claimed by whichever job runs first.
+  const rate = Number(campaign.sendRatePerMinute) > 0 ? Number(campaign.sendRatePerMinute) : DEFAULT_SEND_RATE_PER_MINUTE;
+  const startDelayMs = campaign.scheduledAt ? Math.max(0, new Date(campaign.scheduledAt).getTime() - Date.now()) : 0;
+  const jobs = queuedMessages.map((msg, index) => ({
     name: "send-whatsapp",
     data: {
       messageId: String(msg._id),
@@ -764,6 +768,7 @@ const requeueQueuedMessages = async (campaignId) => {
       languageCode: campaign.templateId.language || "en_US",
       components: buildComponents(msg.variables || {}, campaign.templateId.components || [], campaign.templateId),
     },
+    opts: { delay: Math.round(startDelayMs + (index * 60000) / rate) },
   }));
 
   await whatsappQueue.addBulk(jobs);
@@ -779,14 +784,15 @@ const deleteCampaign = async (id, userId) => {
     throw new Error("Not authorized to delete this campaign");
   }
 
-  const held = await whatsappMessageModel.find({ campaignId: id, billingState: "reserved" });
+  // Only messages that never went out are refunded and removed. Sent ones stay: Meta still
+  // delivers and bills them, their delivery receipts settle the charge, and they are chat history.
+  const unsent = { campaignId: id, status: "QUEUED", metaMessageId: null };
+  const held = await whatsappMessageModel.find({ ...unsent, billingState: "reserved" });
   const whatsappBilling = require("./whatsappBillingService");
   for (const msg of held) {
     await whatsappBilling.settleMessage(msg, "FAILED");
   }
-
-  // Delete associated messages
-  await whatsappMessageModel.deleteMany({ campaignId: id });
+  await whatsappMessageModel.deleteMany(unsent);
 
   // Delete the campaign
   await whatsappCampaignModel.findByIdAndDelete(id);

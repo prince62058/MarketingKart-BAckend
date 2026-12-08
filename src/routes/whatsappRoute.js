@@ -44,15 +44,25 @@ router.post("/whatsapp/meta/sdk/allow-events", authUser, metaOAuthController.sdk
 // ─── Templates ──────────────────────────────────────────────────────────────
 router.post("/whatsapp/templates/sync", authUser, templateController.syncTemplates);
 router.post("/whatsapp/templates/ai-generate", authUser, templateController.aiGenerateTemplate);
-router.post("/whatsapp/templates", authUser, templateController.createTemplate);
+router.post("/whatsapp/templates", authUser, lockNewTemplateFields, templateController.createTemplate);
 router.get("/whatsapp/templates", authUser, templateController.getAllTemplates);
 router.get("/whatsapp/templates/:templateId", authUser, templateController.getTemplateById);
 // Status, category and Meta ids come from Meta (template sync), never from the customer: billing
-// is priced by category, and status decides what may be sent.
-const TEMPLATE_LOCKED_FIELDS = ["status", "category", "metaTemplateId", "wabaId", "phoneNumberId", "createdBy", "businessId", "disable", "deskReview", "rejectedReason", "qualityScore", "quality", "_id"];
+// is priced by category, and status decides what may be sent. What Meta approved (name, language,
+// content) cannot change either: a customer may only set the sample media an approved template
+// sends with.
+const TEMPLATE_EDITABLE_FIELDS = ["headerMediaUrl"];
 function lockTemplateFields(req, _res, next) {
   if (req.user?.userType !== "ADMIN" && req.body && typeof req.body === "object") {
-    for (const k of TEMPLATE_LOCKED_FIELDS) delete req.body[k];
+    for (const k of Object.keys(req.body)) if (!TEMPLATE_EDITABLE_FIELDS.includes(k)) delete req.body[k];
+  }
+  next();
+}
+// A new template starts PENDING with Meta; the request never sets its status or ids.
+const NEW_TEMPLATE_LOCKED_FIELDS = ["status", "metaTemplateId", "wabaId", "phoneNumberId", "createdBy", "disable", "deskReview", "rejectedReason", "qualityScore", "quality", "_id"];
+function lockNewTemplateFields(req, _res, next) {
+  if (req.user?.userType !== "ADMIN" && req.body && typeof req.body === "object") {
+    for (const k of NEW_TEMPLATE_LOCKED_FIELDS) delete req.body[k];
   }
   next();
 }

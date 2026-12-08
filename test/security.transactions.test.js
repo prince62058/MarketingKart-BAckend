@@ -205,3 +205,41 @@ test("anonymous callers cannot touch the wallet endpoints", { skip }, async () =
   const order = await h.call("POST", "/api/createOrder", { token, body: { amount: 10 } });
   assert.equal(order.status, 201, "creating an order still works through the stand-in");
 });
+
+test("one payment cannot be credited to both the main wallet and the WhatsApp wallet", { skip }, async () => {
+  const WaTx = require("../src/models/whatsappTransactionModel");
+  const waTopUp = (paid) => h.call("POST", "/api/whatsapp/wallet/add-money", { token, body: paid });
+  const waBalance = async () => Number((await User.findById(customer._id)).whatsappWallet || 0);
+
+  // Paid into the WhatsApp wallet first, then replayed into the main wallet.
+  const before = { main: await wallet(), wa: await waBalance() };
+  const first = razorpay.pay(razorpay.order(600), 600);
+  const wa = await waTopUp(first);
+  assert.ok([200, 201].includes(wa.status), wa.text);
+  assert.equal(await waBalance(), before.wa + 600);
+  const replayMain = await topUp(first, 600);
+  assert.equal(replayMain.status, 400, replayMain.text);
+  assert.equal(await wallet(), before.main);
+
+  // Paid into the main wallet first, then replayed into the WhatsApp wallet.
+  const second = razorpay.pay(razorpay.order(350), 350);
+  assert.equal((await topUp(second, 350)).status, 200);
+  const replayWa = await waTopUp(second);
+  assert.equal(replayWa.status >= 400, true, replayWa.text);
+  assert.equal(await waBalance(), before.wa + 600);
+  assert.equal(await WaTx.countDocuments({ transactionId: second.paymentId }), 0);
+
+  // A WhatsApp top-up made before payment claims existed is still spent for the main wallet.
+  const old = razorpay.pay(razorpay.order(120), 120);
+  await WaTx.create({ userId: customer._id, type: "CREDIT", mode: "RAZORPAY", amount: 120, transactionId: old.paymentId, description: "older top-up" });
+  assert.equal((await topUp(old, 120)).status, 400);
+
+  // An AI video order is never credited to a wallet.
+  const studioOrder = razorpay.order(999);
+  razorpay.orders.get(studioOrder).notes = { studio: "64b000000000000000000002", user: String(customer._id) };
+  const studioPaid = razorpay.pay(studioOrder, 999);
+  assert.equal((await topUp(studioPaid, 999)).status, 400);
+  assert.equal((await waTopUp(studioPaid)).status >= 400, true);
+  assert.equal(await wallet(), before.main + 350);
+});
+

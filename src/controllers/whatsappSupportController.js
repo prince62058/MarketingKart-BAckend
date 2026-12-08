@@ -19,11 +19,11 @@ exports.createTicket = async (req, res) => {
     });
 
     if (global.io) {
-      global.io.emit("ticketUpdate", {
+      // Only the ticket's owner hears about it (a broadcast reached every connected customer).
+      global.io.to(`user:${req.user._id}`).emit("ticketUpdate", {
         ticketId: ticket._id,
         status: ticket.status,
         message: "New support ticket created",
-        userId: req.user._id
       });
     }
 
@@ -98,11 +98,11 @@ exports.userReply = async (req, res) => {
 
     // Emit real-time update for Admin Dashboard
     if (global.io) {
-      global.io.emit("ticketUpdate", {
+      // Only the ticket's owner hears about it (a broadcast reached every connected customer).
+      global.io.to(`user:${req.user._id}`).emit("ticketUpdate", {
         ticketId: ticket._id,
         status: ticket.status,
         message: "New message from user",
-        userId: req.user._id
       });
     }
 
@@ -200,16 +200,6 @@ exports.adminReply = async (req, res) => {
       });
     }
 
-    // Also notify admin dashboards to update list/detail in real time
-    if (global.io) {
-      global.io.emit("ticketUpdate", {
-        ticketId: ticket._id,
-        status: ticket.status,
-        message: "Support team replied",
-        userId: ticket.userId?._id || ticket.userId
-      });
-    }
-
     return res.status(200).json({ success: true, data: ticket });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
@@ -233,12 +223,6 @@ exports.updateTicketStatus = async (req, res) => {
     if (!ticket) return res.status(404).json({ success: false, message: "Ticket not found" });
 
     if (global.io) {
-      global.io.emit("ticketUpdate", {
-        ticketId: ticket._id,
-        status: ticket.status,
-        message: "Ticket status updated",
-        userId: ticket.userId
-      });
       global.io.to(`user:${ticket.userId}`).emit("ticketUpdate", {
         ticketId: ticket._id,
         status: ticket.status,

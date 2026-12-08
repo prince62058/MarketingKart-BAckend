@@ -1,4 +1,4 @@
-const http = require("http");
+const https = require("https");
 const nodemailer = require("nodemailer");
 
 const otpLimits = {}; // In-memory store for OTP counts
@@ -39,7 +39,7 @@ exports.sendOtp = (mobile, otp) => {
     },
   };
 
-  const req = http.request(options, function (res) {
+  const req = https.request(options, function (res) {
     const chunks = [];
 
     res.on("data", function (chunk) {

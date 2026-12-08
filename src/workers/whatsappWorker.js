@@ -7,6 +7,8 @@ const whatsappAccountModel = require("../models/whatsappAccountModel");
 const whatsappBilling = require("../services/whatsappBillingService");
 
 let worker = null;
+// A claim older than this belongs to a worker that died mid-send; the message may be tried again.
+const CLAIM_MS = 10 * 60 * 1000;
 
 const processJob = async (job) => {
   const {
@@ -25,6 +27,23 @@ const processJob = async (job) => {
 
     if (campaign.status === "PAUSED") {
       console.log(`[WhatsApp Worker] Campaign ${campaignId} is paused. Preserving queued message ${messageId}.`);
+      return;
+    }
+
+    // Claim the message. A second job for it (a resumed campaign, a retry) finds it already sent or
+    // being sent and does nothing, so no customer ever gets the same campaign message twice.
+    const claimed = await whatsappMessageModel.findOneAndUpdate(
+      {
+        _id: messageId,
+        status: "QUEUED",
+        metaMessageId: null,
+        $or: [{ sendingAt: null }, { sendingAt: { $lt: new Date(Date.now() - CLAIM_MS) } }],
+      },
+      { $set: { sendingAt: new Date() } },
+      { new: true, projection: { _id: 1 } }
+    );
+    if (!claimed) {
+      console.log(`[WhatsApp Worker] Message ${messageId} is already sent or being sent; skipping.`);
       return;
     }
 
@@ -62,7 +81,19 @@ const processJob = async (job) => {
     }
 
     const wamid = result?.messages?.[0]?.id;
-    sentToMeta = Boolean(wamid);
+    sentToMeta = true;
+
+    // Record the send straight away, before the chat bookkeeping below, which may fail.
+    const marked = await whatsappMessageModel.updateOne(
+      { _id: messageId, status: "QUEUED" },
+      { $set: { status: "SENT", metaMessageId: wamid || null, sentAt: new Date(), sendingAt: null } }
+    );
+    if (marked.modifiedCount) {
+      await whatsappCampaignModel.findByIdAndUpdate(campaignId, {
+        $inc: { "stats.sent": 1, "stats.queued": -1 },
+        $set: { status: "RUNNING" },
+      });
+    }
 
     const whatsappConversationModel = require("../models/whatsappConversationModel");
     const businessModel = require("../models/businessModel");
@@ -111,25 +142,15 @@ const processJob = async (job) => {
       await conversation.save();
     }
 
-    const updatedMessage = await whatsappMessageModel.findOneAndUpdate(
-      { _id: messageId, status: "QUEUED" },
-      {
-        conversationId: conversation._id,
-        status: "SENT",
-        metaMessageId: wamid || null,
-        sentAt: new Date(),
-      },
+    const updatedMessage = await whatsappMessageModel.findByIdAndUpdate(
+      messageId,
+      { $set: { conversationId: conversation._id } },
       { new: true }
     );
 
     if (!updatedMessage) {
       return;
     }
-
-    await whatsappCampaignModel.findByIdAndUpdate(campaignId, {
-      $inc: { "stats.sent": 1, "stats.queued": -1 },
-      $set: { status: "RUNNING" },
-    });
 
     // Check if campaign is now fully processed (queued count = 0)
     const updatedCampaign = await whatsappCampaignModel.findById(campaignId, "stats status");
@@ -191,6 +212,13 @@ const processJob = async (job) => {
       global.io.to(`conversation:${conversation._id}`).emit("chatMessage", messagePayload);
     }
   } catch (error) {
+    if (sentToMeta) {
+      // Meta has the message; only the chat bookkeeping failed. Retrying would send it again.
+      console.error(`[WhatsApp Worker] Message ${messageId} sent, but saving the chat failed:`, error.message);
+      return;
+    }
+    // Give the claim back so the retry can send it.
+    await whatsappMessageModel.updateOne({ _id: messageId, status: "QUEUED" }, { $set: { sendingAt: null } }).catch(() => {});
     const errData = error?.response?.data?.error || {};
     const maxAttempts = job?.opts?.attempts || 1;
     const isFinalAttempt = (job.attemptsMade + 1) >= maxAttempts;
@@ -284,4 +312,4 @@ const stopWhatsAppWorker = async () => {
   }
 };
 
-module.exports = { startWhatsAppWorker, stopWhatsAppWorker };
+module.exports = { startWhatsAppWorker, stopWhatsAppWorker, processJob };

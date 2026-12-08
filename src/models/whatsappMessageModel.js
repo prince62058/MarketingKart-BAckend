@@ -88,6 +88,8 @@ const whatsappMessageSchema = new mongoose.Schema(
       default: null,
     },
     sentAt: { type: Date, default: null },
+    // Set while the campaign worker is sending this message, so a duplicate job never sends it twice.
+    sendingAt: { type: Date, default: null },
     deliveredAt: { type: Date, default: null },
     readAt: { type: Date, default: null },
     failedAt: { type: Date, default: null },
@@ -118,6 +120,8 @@ whatsappMessageSchema.index({ status: 1 });
 whatsappMessageSchema.index({ to: 1 });
 whatsappMessageSchema.index({ phoneNumberId: 1, to: 1, direction: 1, createdAt: -1 });
 whatsappMessageSchema.index({ createdAt: -1 });
+// The chat thread, newest first: inbox, automations and the AI bot read a conversation this way.
+whatsappMessageSchema.index({ conversationId: 1, createdAt: -1 });
 whatsappMessageSchema.index({ phoneNumberId: 1, createdAt: -1 });
 whatsappMessageSchema.index({ status: 1, createdAt: -1 });
 

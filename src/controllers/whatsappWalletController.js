@@ -19,10 +19,13 @@ const getRazorpayClient = () => {
     throw new Error("Razorpay is not configured on the server");
   }
 
-  return new Razorpay({
+  const client = new Razorpay({
     key_id: keyId,
     key_secret: keySecret,
   });
+  // Tests point this at a local stand-in for Razorpay; production leaves it unset.
+  if (process.env.RAZORPAY_API_BASE_URL) client.api.rq.defaults.baseURL = process.env.RAZORPAY_API_BASE_URL;
+  return client;
 };
 
 const verifyRazorpaySignature = ({ orderId, paymentId, signature }) => {
@@ -54,6 +57,8 @@ exports.createOrder = async (req, res) => {
       amount: Math.round(amount * 100),
       currency: "INR",
       receipt: `wa_${Date.now()}`,
+      // Ties the order to the buyer and to the WhatsApp wallet, so nobody can spend it elsewhere.
+      notes: { userId: String(req.user._id), purpose: "whatsapp_wallet" },
     });
     // The key id is public. Sending it with the order means the panel always opens checkout
     // with the same Razorpay account that created the order (live or test, as the server is set).
@@ -65,6 +70,9 @@ exports.createOrder = async (req, res) => {
 
 // ─── Add Money to WhatsApp Wallet ──────────────────────────────────────────
 exports.addMoney = async (req, res) => {
+  // The payment-claim collection must exist before the transaction starts (see paymentClaim).
+  const { ensureCollection, assertOrderOwner, claimPayment } = require("../helpers/paymentClaim");
+  await ensureCollection().catch(() => {});
   const session = await mongoose.startSession();
   try {
     session.startTransaction();
@@ -97,6 +105,13 @@ exports.addMoney = async (req, res) => {
       if (existingPayment) {
         throw new Error("This Razorpay payment has already been processed");
       }
+      // A payment already credited to the main wallet (before payment claims existed) is spent.
+      const mainWallet = await require("../models/transtionModel").findOne({
+        $or: [{ transactionId: paymentId }, { razorpayOrderId: orderId }],
+      }).select("_id").session(session).lean();
+      if (mainWallet) {
+        throw new Error("This Razorpay payment has already been processed");
+      }
 
       // Never trust the client-supplied amount — re-derive the credited amount
       // from Razorpay's own order record so a client can't request a bigger
@@ -105,6 +120,11 @@ exports.addMoney = async (req, res) => {
       if (verifiedOrder.status !== "paid" || !verifiedOrder.amount_paid) {
         throw new Error("Payment not confirmed by Razorpay");
       }
+      // An AI video order is paid for credits there, never for this wallet.
+      if (verifiedOrder.notes?.studio) throw new Error("This payment was for something else");
+      assertOrderOwner(verifiedOrder, req.user._id);
+      // One payment pays for one thing, across every product (main wallet, plans, AI video).
+      await claimPayment({ paymentId, orderId, userId: req.user._id, purpose: "whatsapp_wallet" }, session);
       roundedAmount = parseFloat((verifiedOrder.amount_paid / 100).toFixed(2));
     }
 
@@ -274,10 +294,13 @@ exports.getAllTransactions = async (req, res) => {
     }
 
     const { page = 1, type, mode, search, userId } = req.query;
-    const limit = 20;
+    const limit = Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const query = {};
 
-    if (userId) query.userId = userId;
+    if (userId) {
+      if (!/^[a-f0-9]{24}$/i.test(String(userId))) return res.status(400).json({ success: false, message: "userId is not valid" });
+      query.userId = userId;
+    }
     if (type && type !== "ALL") query.type = type;
     if (mode && mode !== "ALL") query.mode = mode;
 
@@ -300,7 +323,7 @@ exports.getAllTransactions = async (req, res) => {
       ];
     }
 
-    const skip = (parseInt(page) - 1) * limit;
+    const skip = (Math.max(1, parseInt(page, 10) || 1) - 1) * limit;
     const [data, total] = await Promise.all([
       WhatsAppTransaction.find(query)
         .populate("userId", "name email mobile whatsappWallet")

@@ -138,7 +138,7 @@ exports.getAllBusiness = async (req, res) => {
     const skip = (page - 1) * limit;
     let query = {};
 
-    if (search) query.businessName = new RegExp(search, "i");
+    if (search) query.businessName = new RegExp(require("../helpers/escapeRegex")(String(search).slice(0, 80)), "i");
     if (disable) query.disable = disable;
     if (type) query.type = type;
     if (isBmAccessProvidedToAdminBm)

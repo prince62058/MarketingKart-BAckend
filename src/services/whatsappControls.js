@@ -252,7 +252,8 @@ async function guard(req, res, next) {
   const path = req.path;
   if (!path.startsWith("/whatsapp/") || NEVER_GUARDED.some((p) => path.startsWith(p))) return next();
   const header = req.get("authorization") || "";
-  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
+  // Read the token exactly as authUser does, so a bare token (no "Bearer ") cannot skip the guard.
+  const token = header.startsWith("Bearer ") ? header.slice(7).trim() : header.trim();
   if (!token) return next();
   let userId;
   try { userId = decodeAuthToken(token)?.userId; } catch (_) { userId = null; }

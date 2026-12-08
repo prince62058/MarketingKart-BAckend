@@ -69,5 +69,7 @@ const whatsappConversationSchema = new mongoose.Schema(
 );
 
 whatsappConversationSchema.index({ phoneNumberId: 1, customerPhone: 1 }, { unique: true });
+// Inbox lists: a business's chats, newest first.
+whatsappConversationSchema.index({ businessId: 1, lastMessageAt: -1 });
 
 module.exports = mongoose.model("whatsappConversation", whatsappConversationSchema);
