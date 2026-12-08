@@ -78,6 +78,8 @@ router.post("/whatsapp/campaigns/ai-fill", authUser, campaignController.aiFillCa
 router.get("/whatsapp/campaigns/quote", authUser, campaignController.quoteCampaign);
 router.get("/whatsapp/campaigns", authUser, campaignController.getAllCampaigns);
 router.get("/whatsapp/campaigns/:campaignId", authUser, campaignController.getCampaignById);
+router.get("/whatsapp/campaigns/:campaignId/segments", authUser, campaignController.getCampaignSegments);
+router.post("/whatsapp/campaigns/:campaignId/retarget", authUser, campaignController.retargetAudience);
 router.put("/whatsapp/campaigns/:campaignId/pause", authUser, campaignController.pauseCampaign);
 router.put("/whatsapp/campaigns/:campaignId/resume", authUser, campaignController.resumeCampaign);
 router.delete("/whatsapp/campaigns/:campaignId", authUser, campaignController.deleteCampaign);

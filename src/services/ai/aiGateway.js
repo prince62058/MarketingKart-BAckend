@@ -40,6 +40,7 @@ const FEATURES = {
   ad_media: { effort: "medium", headroom: 4000 },
   interests: { effort: "low", headroom: 1500 },
   campaign_name: { effort: "low", headroom: 1500 },
+  template_writer: { effort: "low", headroom: 2000 },
   video_script: { effort: "low", headroom: 2000 },
   developer_chat: { effort: "low", headroom: 2000 },
   ads_agent: { effort: "medium", headroom: 8000 },

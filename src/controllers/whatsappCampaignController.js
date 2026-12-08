@@ -348,6 +348,45 @@ exports.getCampaignReport = async (req, res) => {
   }
 };
 
+/**
+ * How a campaign landed, by segment: delivered, read, unread, replied, not replied, tapped a
+ * quick-reply button, failed. Contacts who unsubscribed are left out.
+ */
+exports.getCampaignSegments = async (req, res) => {
+  try {
+    const campaign = await whatsappCampaignService.getCampaignById(req.params.campaignId, {
+      createdBy: req.user._id,
+      isAdmin: req.user.userType === "ADMIN",
+    });
+    if (!campaign) return res.status(404).json({ success: false, message: "Campaign not found" });
+    const retarget = require("../services/whatsappRetargetService");
+    const out = await retarget.segmentsFor(campaign, campaign.createdBy?._id || campaign.createdBy);
+    return res.status(200).json({ success: true, data: { counts: out.counts, buttons: out.buttons, optedOut: out.optedOut } });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/** The contacts in one segment, for a follow-up campaign. Body: { segment }. */
+exports.retargetAudience = async (req, res) => {
+  try {
+    const retarget = require("../services/whatsappRetargetService");
+    const segment = String(req.body?.segment || "");
+    if (!retarget.SEGMENTS.includes(segment)) {
+      return res.status(400).json({ success: false, message: `segment must be one of: ${retarget.SEGMENTS.join(", ")}` });
+    }
+    const campaign = await whatsappCampaignService.getCampaignById(req.params.campaignId, {
+      createdBy: req.user._id,
+      isAdmin: req.user.userType === "ADMIN",
+    });
+    if (!campaign) return res.status(404).json({ success: false, message: "Campaign not found" });
+    const out = await retarget.segmentsFor(campaign, campaign.createdBy?._id || campaign.createdBy);
+    return res.status(200).json({ success: true, data: { segment, campaign: { _id: campaign._id, name: campaign.name }, contacts: out.people[segment] } });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 exports.getWhatsAppStats = async (req, res) => {
   try {
     const { businessId } = req.query;
