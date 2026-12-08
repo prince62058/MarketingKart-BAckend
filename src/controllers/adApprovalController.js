@@ -7,8 +7,9 @@ exports.review = async (req, res) => {
       ? await service.approveCampaign(internalCampaignId, req.user._id)
       : action === 'REJECT'
         ? await service.rejectCampaign(internalCampaignId, req.user._id, reason)
-        : action === 'RETRY' ? await service.retryCampaign(internalCampaignId) : null;
+        : action === 'RETRY' ? await service.retryCampaign(internalCampaignId)
+          : action === 'REFUND' ? await service.refundFailedDelivery(internalCampaignId, req.user._id, reason) : null;
     if (!data) throw new Error('Invalid review action');
-    return res.json({ success: true, message: action === 'REJECT' ? 'Ad rejected and full payment refunded to wallet' : 'Approved ad queued for Meta submission', data });
+    return res.json({ success: true, message: action === 'REJECT' ? 'Ad rejected and full payment refunded to wallet' : action === 'REFUND' ? 'Full payment refunded to the customer\'s wallet' : 'Approved ad queued for Meta submission', data });
   } catch (error) { return res.status(409).json({ success: false, message: error.message }); }
 };

@@ -26,6 +26,27 @@ exports.quoteCampaign = async (req, res) => {
   }
 };
 
+exports.parseContacts = async (req, res) => {
+  try {
+    if (!req.file) return res.status(400).json({ success: false, message: "Choose an Excel (.xlsx, .xls) or CSV file." });
+    let fileBuffer = req.file.buffer;
+    if (!fileBuffer) {
+      const axios = require("axios");
+      const response = await axios.get(req.file.location, { responseType: "arraybuffer", timeout: 30000 });
+      fileBuffer = Buffer.from(response.data);
+    }
+    const parsed = whatsappCampaignService.parseContactsExcel(fileBuffer);
+    const phones = [...new Set(parsed.contacts.map((c) => c.phone).filter(Boolean))];
+    return res.status(200).json({
+      success: true,
+      data: { phones, count: phones.length, errors: (parsed.errors || []).slice(0, 20) },
+    });
+  } catch (error) {
+    console.error("[parse contacts]", error.message);
+    return res.status(400).json({ success: false, message: "Could not read this file. Save it as .xlsx or .csv and try again." });
+  }
+};
+
 exports.createCampaign = async (req, res) => {
   try {
     const {
@@ -113,8 +134,11 @@ exports.createCampaign = async (req, res) => {
       }
       throw error;
     }
-    const { campaign, enqueuedCount, skippedOptedOut = 0 } = launched;
-    const optNote = skippedOptedOut ? ` (${skippedOptedOut} opted-out contact${skippedOptedOut === 1 ? "" : "s"} left out)` : "";
+    const { campaign, enqueuedCount, skippedOptedOut = 0, skippedSample = 0 } = launched;
+    const optNote = [
+      skippedOptedOut ? ` (${skippedOptedOut} opted-out contact${skippedOptedOut === 1 ? "" : "s"} left out)` : "",
+      skippedSample ? ` (${skippedSample} sample number${skippedSample === 1 ? "" : "s"} left out)` : "",
+    ].join("");
 
     return res.status(201).json({
       success: true,
@@ -125,6 +149,7 @@ exports.createCampaign = async (req, res) => {
       totalContacts: enqueuedCount,
       skipped: contacts.length - enqueuedCount,
       skippedOptedOut,
+      skippedSample,
       parseErrors: errors,
     });
   } catch (error) {

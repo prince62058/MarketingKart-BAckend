@@ -409,7 +409,7 @@ exports.adListForAdmin = async (req, res) => {
 
     if (status) query.status = status;
     if (addTypeId) query.addTypeId = addTypeId;
-    if (search) query.title = new RegExp(search, "i");
+    if (search) query.title = new RegExp(require("../helpers/escapeRegex")(String(search).slice(0, 100)), "i");
 
     const skip = (page - 1) * limit;
 

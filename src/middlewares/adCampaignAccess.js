@@ -2,6 +2,7 @@ const Campaign = require('../models/internalCampiagnModel');
 const Business = require('../models/businessModel');
 // Statuses a customer may set on their own ad. Admin-only routes keep their own checks.
 const CUSTOMER_STATUSES = ['ACTIVE', 'PAUSED', 'COMPLETED', 'DELETED'];
+const FINISHED = ['COMPLETED', 'DELETED', 'ARCHIVED', 'REJECTED', 'ADMIN_REJECTED', 'DELIVERY_ERROR'];
 
 exports.requireDeliveryAccess = async (req, res, next) => {
   const fromBody = req.body?.internalCampaignId;
@@ -27,6 +28,19 @@ exports.requireDeliveryAccess = async (req, res, next) => {
   }
   if (campaign.approvalStatus && (campaign.approvalStatus !== 'APPROVED' || campaign.deliveryJobState !== 'DONE')) {
     return res.status(409).json({ success: false, message: 'Campaign is awaiting admin approval or Meta submission. Delivery cannot be changed yet.' });
+  }
+  // A customer may restart only an ad they paused themselves. A finished, rejected or failed ad
+  // would otherwise start spending again on MarketingKart's ad account without a new payment.
+  if (status !== undefined && caller.userType !== 'ADMIN') {
+    const wanted = String(status);
+    if (wanted === 'ACTIVE' && (campaign.status !== 'PAUSED' || campaign.pausedByAdmin)) {
+      return res.status(409).json({ success: false, message: campaign.pausedByAdmin
+        ? 'MarketingKart paused this ad. Contact support to start it again.'
+        : 'Only a paused ad can be started again. Create a new ad to run it again.' });
+    }
+    if (wanted === 'PAUSED' && FINISHED.includes(campaign.status)) {
+      return res.status(409).json({ success: false, message: 'This ad has already finished.' });
+    }
   }
   if (campaign.approvalStatus && req.path === '/resetAd') {
     return res.status(409).json({ success: false, message: 'Create a new ad request to renew this campaign. Every new paid campaign requires admin approval.' });

@@ -86,6 +86,13 @@ async function initializeBackgroundTasks() {
             console.error("❌ Failed to start drip & reminder scheduler:", error.message);
         }
 
+        // Razorpay payments the app never reported (closed mid-checkout): report or credit them.
+        try {
+            require("../services/paymentReconcile").startPaymentReconcile();
+        } catch (error) {
+            console.error("❌ Failed to start payment reconcile:", error.message);
+        }
+
         console.log("✅ Background tasks initialized successfully.");
     } catch (error) {
         console.error("❌ Failed to initialize background tasks:", error);

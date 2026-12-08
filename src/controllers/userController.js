@@ -28,11 +28,23 @@ const internalCampiagnModel = require("../models/internalCampiagnModel");
 /** Live Meta spend (with 18% GST) for one campaign; falls back to DB spendAmount.
  * spendAmount in DB already includes GST + AddAmountInsights (from liveSpendSync).
  */
+// The wallet screen polls every few seconds; ask Meta at most once a minute per ad so the ad
+// account is not throttled (a throttled account also blocks creating new ads).
+const liveSpendCache = new Map();
+const LIVE_SPEND_TTL_MS = 60 * 1000;
+
 const fetchLiveCampaignSpend = async (campaign) => {
   const addAmount = Number(campaign?.AddAmountInsights?.totalSpendBudget) || 0;
   const dbSpend = Number(campaign?.spendAmount) || 0;
 
   if (campaign?.mainAdId && process.env.systemUserAccessToken) {
+    const cacheKey = String(campaign.mainAdId);
+    const hit = liveSpendCache.get(cacheKey);
+    if (hit && Date.now() - hit.at < LIVE_SPEND_TTL_MS) {
+      return hit.spend === null ? dbSpend : Math.ceil(hit.spend * 1.18) + addAmount;
+    }
+    if (liveSpendCache.size > 5000) liveSpendCache.clear();
+    liveSpendCache.set(cacheKey, { at: Date.now(), spend: null });
     try {
       const { data: response } = await axios.get(
         `https://graph.facebook.com/v22.0/${campaign.mainAdId}/insights`,
@@ -50,6 +62,7 @@ const fetchLiveCampaignSpend = async (campaign) => {
       if (spendRaw !== undefined && spendRaw !== null && spendRaw !== "") {
         const spend = parseFloat(spendRaw);
         if (Number.isFinite(spend) && spend >= 0) {
+          liveSpendCache.set(cacheKey, { at: Date.now(), spend });
           // Fresh Meta: GST + manual add (same as liveSpendSync)
           return Math.ceil(spend * 1.18) + addAmount;
         }

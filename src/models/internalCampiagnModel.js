@@ -10,12 +10,15 @@ const internalCampiagnModel = new mongoose.Schema(
     chargedAmount: Number,
     chargedUserId: { type: ObjectId, ref: "userModel" },
     refundedAt: Date,
+    refundedBy: { type: ObjectId, ref: "userModel" },
     submissionKey: { type: String },
     submissionPayload: { type: mongoose.Schema.Types.Mixed, select: false },
     submissionPageId: String,
     deliveryJobState: { type: String, enum: ["QUEUED", "RUNNING", "DONE", "FAILED"] },
     deliveryJobLease: Date,
     nextDeliveryAttemptAt: Date,
+    // Build attempts at Meta; after MAX the job stops retrying so an admin can retry or refund it.
+    deliveryAttempts: { type: Number, default: 0 },
     creativeId: String,
     businessId: {
       type: ObjectId,
@@ -164,6 +167,8 @@ const internalCampiagnModel = new mongoose.Schema(
       type: Boolean,
       default: false,
     },
+    // An ad an admin paused stays paused until an admin starts it again.
+    pausedByAdmin: { type: Boolean, default: false },
     metaCreateError: {
       type: String,
       default: null,

@@ -30,6 +30,9 @@ const response = () => ({ code: 200, status(n) { this.code=n; return this; }, js
 before(async () => {
   const uri = process.env.AD_APPROVAL_TEST_URI;
   if (!/^mongodb:\/\/127\.0\.0\.1:27187\/codex_ad_approval_test(?:\?|$)/.test(uri || '')) throw new Error('Explicit isolated local AD_APPROVAL_TEST_URI required');
+  // The Meta helpers read the real process env; axios is mocked, so this token never leaves the test.
+  process.env.systemUserAccessToken = 'test-token';
+  process.env.adAccountId = 'test-account';
   await mongoose.connect(uri);
   await mongoose.connection.dropDatabase();
   await Promise.all([Campaign.init(), User.init(), Transaction.init(), Business.init(), AdType.init(), Company.init()]);
@@ -45,7 +48,7 @@ before(async () => {
     '../helpers/appNotificationHelper': {}, '../utils/bucketHelper': {},
     './transtionController': { createTransaction: async (doc, session) => (await Transaction.create([doc], { session }))[0]._id },
   };
-  const ctx = { __filename: file, __dirname: path.dirname(file), exports: {}, require: name => mocks[name] || realRequire(name), process: { env: {adAccountId:"test-account"} }, console: { log(){},info(){},warn(){},error(){} }, Buffer, URLSearchParams, setTimeout, clearTimeout };
+  const ctx = { __filename: file, __dirname: path.dirname(file), exports: {}, require: name => mocks[name] || realRequire(name), process: { env: {adAccountId:"test-account", systemUserAccessToken:"test-token"} }, console: { log(){},info(){},warn(){},error(){} }, Buffer, URLSearchParams, setTimeout, clearTimeout };
   vm.runInNewContext(fs.readFileSync(file, 'utf8') + '\naddCreativeImg = async () => ({id: \"test-creative\"}); getFormId = async () => ({leadFormId: \"test-form\"});', ctx, { filename: file });
   controller = ctx.exports;
 });
@@ -137,16 +140,26 @@ test('billing retry shifts paused delivery dates but does not extend a campaign 
   await service.deliverCampaign(c,deps);
   const schedule=calls.find(x=>x.payload.start_time).payload;
   assert.equal((Date.parse(schedule.end_time)-Date.parse(schedule.start_time))/1000,86400);
-  assert.ok(Date.parse(schedule.start_time)>Date.now());assert.equal(calls.find(x=>x.payload.spend_cap).payload.spend_cap,100000);
+  assert.ok(Date.parse(schedule.start_time)>Date.now());
+  // Meta refuses a spend_cap under about US$100: a ₹1,000 ad relies on its budget and end date.
+  assert.equal(calls.some(x=>x.payload.spend_cap),false);
   parentStatus='ACTIVE';calls.length=0;await service.deliverCampaign(c,deps);
   assert.equal(calls.some(x=>x.payload.start_time),false);
+});
+test('a large ad gets a campaign spend cap, and a refused cap does not stop delivery',async()=>{
+  const c={_id:'c2',approvalStatus:'APPROVED',paymentStatus:'APPROVED',submissionPageId:'page',mainAdId:'ad',facebookAdSetId:'adset',externalCampiagnId:'ext',location:{countries:['IN']},totalBudget:20000};
+  const calls=[];
+  const deps={api:{get:async()=>({data:{status:'ACTIVE',targeting:{geo_locations:{countries:['IN']}}}}),post:async(url,payload)=>{calls.push({url,payload});if(payload.spend_cap)throw new Error('spend cap refused');}},models:{Business:{findById:()=>({lean:async()=>({pageId:'page'})})},External:{findById:async()=>({meta_CampaignId:'campaign'})},Campaign:{updateOne:async()=>{}}}};
+  await service.deliverCampaign(c,deps);
+  assert.equal(calls.find(x=>x.payload.spend_cap).payload.spend_cap,2000000);
+  assert.deepEqual(calls.filter(x=>x.payload.status==='ACTIVE').map(x=>x.url.split('/').pop()),['ad','adset','campaign']);
 });
 test('normal users cannot call admin approval and pending delivery controls are blocked',async()=>{
   const {isAdmin}=require('../src/middlewares/authMidd');const res=response();let next=false;
   isAdmin({user:owner},res,()=>{next=true});assert.equal(next,false);assert.equal(res.code,401);
   const {requireDeliveryAccess}=require('../src/middlewares/adCampaignAccess');
   const c=await Campaign.findOne({submissionKey:'wallet_once'});const gate=response();
-  await requireDeliveryAccess({body:{internalCampaignId:c._id},user:owner},gate,()=>{next=true});assert.equal(gate.code,409);assert.equal(next,false);
+  await requireDeliveryAccess({body:{internalCampaignId:c._id},query:{},user:owner},gate,()=>{next=true});assert.equal(gate.code,409);assert.equal(next,false);
 });
 test('Meta city/state/PIN selection is saved and sent to ad set unchanged',async()=>{
   const location={cities:[{key:'1019761',radius:0,distance_unit:'kilometer'}],regions:[{key:'1753'}],zips:[{key:'IN:462023'}]};

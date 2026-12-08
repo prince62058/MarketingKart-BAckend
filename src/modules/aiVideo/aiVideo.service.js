@@ -439,7 +439,8 @@ async function createProject(userId, businessId, input, voiceFile = null) {
   }
   const ownVoice = Boolean(voiceFile) && !clonedVoiceId;
   let script = String(input.script || "").trim();
-  if (!script && !ownVoice) script = (await scriptWriter.write({ ...input, userId })).script;
+  // The app sends the idea as `prompt` (quick create) or `title`; the writer reads `topic`.
+  if (!script && !ownVoice) script = (await scriptWriter.write({ ...input, topic: input.topic || input.prompt || input.title, userId })).script;
   if (script.length > config.maxScriptChars) {
     throw httpError(400, `Keep the script under ${config.maxScriptChars} characters so the video stays short.`);
   }

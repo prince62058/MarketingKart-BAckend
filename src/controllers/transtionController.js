@@ -52,9 +52,11 @@
         notes: { userId: String(req.user._id) },
       });
 
+      // The app opens checkout with this key, so it always matches the account that made the order.
       res.status(201).json({ 
         success: true, 
-        order 
+        order,
+        key: process.env.RAZORPAY_KEY_ID,
       });
     } catch (error) {
       res.status(500).json({ 

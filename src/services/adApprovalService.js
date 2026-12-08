@@ -9,6 +9,8 @@ const { assertGeoMatches } = require('../helpers/metaGeoTargeting');
 const { syncCampaignStatuses } = require('../helpers/metaStatusHelper');
 
 const fundingIssue = message => /insufficient.*(fund|balance)|payment|billing|spending limit|account.*balance/i.test(message || '');
+const SPEND_CAP_MIN_RUPEES = 10000;
+const MAX_DELIVERY_ATTEMPTS = 6;
 const retryableIssue = error => fundingIssue(error.message) || error.response?.data?.error?.is_transient || /timeout|ECONNRESET|ETIMEDOUT|temporar/i.test(error.message || '');
 const shiftedSchedule = (payload, now = Date.now()) => {
   const start = Number(payload.startDate), end = Number(payload.endDate);
@@ -56,10 +58,37 @@ async function rejectCampaign(id, adminId, reason) {
   } finally { await session.endSession(); }
 }
 
+// An approved, paid ad that Meta would not build (wrong Page, rejected media, a setting Meta
+// refuses...) used to keep the customer's money for good: REJECT only works before approval.
+// Its Meta objects are all still paused (the parent is enabled last), so nothing was spent.
+async function refundFailedDelivery(id, adminId, reason) {
+  if (!String(reason || '').trim()) throw new Error('A refund reason is required');
+  const session = await mongoose.startSession();
+  let result;
+  try {
+    await session.withTransaction(async () => {
+      const campaign = await Campaign.findOneAndUpdate(
+        { _id: id, approvalStatus: 'APPROVED', paymentStatus: 'APPROVED', refundedAt: null, deliveryJobState: 'FAILED' },
+        { $set: { status: 'DELIVERY_ERROR', rejectionReason: String(reason).trim(), refundedAt: new Date(), refundedBy: adminId },
+          $unset: { nextDeliveryAttemptAt: 1, deliveryJobLease: 1 } }, { new: true, session },
+      );
+      if (!campaign) throw new Error('Only an approved ad whose Meta submission failed can be refunded');
+      if (!(campaign.chargedAmount > 0) || !campaign.chargedUserId) throw new Error('Original debit details are missing; refund was not applied');
+      const refund = await User.updateOne({ _id: campaign.chargedUserId }, { $inc: { wallet: campaign.chargedAmount } }, { session });
+      if (!refund.matchedCount) throw new Error('Wallet owner not found');
+      await Transaction.create([{ type: 'CREDIT', walletType: 'MAIN', userId: campaign.chargedUserId,
+        businessId: campaign.businessId, adsId: campaign._id, amount: campaign.chargedAmount,
+        transactionId: `delivery_refund_${campaign._id}`, description: 'Full wallet refund — ad could not be created on Meta' }], { session });
+      result = campaign;
+    });
+    return result;
+  } finally { await session.endSession(); }
+}
+
 async function retryCampaign(id) {
   const result = await Campaign.findOneAndUpdate(
     { _id: id, approvalStatus: 'APPROVED', paymentStatus: 'APPROVED', refundedAt: null, deliveryJobState: 'FAILED' },
-    { $set: { deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: new Date(), status: 'PREPARING' } }, { new: true },
+    { $set: { deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: new Date(), status: 'PREPARING', deliveryAttempts: 0 } }, { new: true },
   );
   if (!result) throw new Error('Only an approved delivery failure can be retried');
   return result;
@@ -116,9 +145,17 @@ async function deliverCampaign(campaign, deps = {}) {
       } });
     }
   }
-  // A daily budget may fluctuate at Meta; the campaign cap bounds total delivery.
-  if (campaign.totalBudget > 0) await api.post(`https://graph.facebook.com/v22.0/${external.meta_CampaignId}`,
-    { spend_cap: Math.floor(campaign.totalBudget * 100) }, requestOptions);
+  // A daily budget may fluctuate at Meta; the campaign cap bounds total delivery. Meta refuses a
+  // spend_cap under about US$100, so a smaller ad relies on its budget and end date instead, and a
+  // refused cap never stops an otherwise finished ad.
+  if (campaign.totalBudget >= SPEND_CAP_MIN_RUPEES) {
+    try {
+      await api.post(`https://graph.facebook.com/v22.0/${external.meta_CampaignId}`,
+        { spend_cap: Math.floor(campaign.totalBudget * 100) }, requestOptions);
+    } catch (error) {
+      console.warn('[adApproval] spend cap not set:', error.response?.data?.error?.message || error.message);
+    }
+  }
   // Enable the parent last. A partially built ad must never spend.
   for (const id of [campaign.mainAdId, campaign.facebookAdSetId, external.meta_CampaignId]) {
     await api.post(`https://graph.facebook.com/v22.0/${id}`, { status: 'ACTIVE' }, {
@@ -157,10 +194,12 @@ function startAdApprovalWorker() {
       catch (error) {
         const detail = error.response?.data?.error;
         const message = detail?.error_user_msg || detail?.message || error.message;
-        const retry = retryableIssue({ ...error, message });
+        // Waiting for funds may take days; any other retryable error gets MAX_DELIVERY_ATTEMPTS tries.
+        const attempts = (campaign.deliveryAttempts || 0) + 1;
+        const retry = retryableIssue({ ...error, message }) && (fundingIssue(message) || attempts < MAX_DELIVERY_ATTEMPTS);
         await Campaign.updateOne({ _id: campaign._id }, { $set: {
           status: fundingIssue(message) ? 'WAITING_FOR_FUNDS' : 'DELIVERY_ERROR',
-          metaCreateError: message, metaStatusReason: message,
+          metaCreateError: message, metaStatusReason: message, deliveryAttempts: attempts,
           deliveryJobState: retry ? 'QUEUED' : 'FAILED', nextDeliveryAttemptAt: new Date(Date.now() + 5 * 60000),
         }, $unset: { deliveryJobLease: 1 } });
       } finally { clearInterval(heartbeat); }
@@ -171,4 +210,4 @@ function startAdApprovalWorker() {
   timer.unref?.();
   tick();
 }
-module.exports = { approveCampaign, rejectCampaign, retryCampaign, deliverCampaign, startAdApprovalWorker, shiftedSchedule, fundingIssue };
+module.exports = { approveCampaign, rejectCampaign, refundFailedDelivery, retryCampaign, deliverCampaign, startAdApprovalWorker, shiftedSchedule, fundingIssue };

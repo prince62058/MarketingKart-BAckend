@@ -85,6 +85,8 @@ router.post(
   campaignController.createCampaign
 );
 router.post("/whatsapp/campaigns/ai-fill", authUser, campaignController.aiFillCampaign);
+// Reads the numbers out of an Excel / CSV file for the app's campaign builder. Sends nothing.
+router.post("/whatsapp/campaigns/parse-contacts", authUser, uploadExcel.single("contacts"), campaignController.parseContacts);
 router.get("/whatsapp/campaigns/quote", authUser, campaignController.quoteCampaign);
 router.get("/whatsapp/campaigns", authUser, campaignController.getAllCampaigns);
 router.get("/whatsapp/campaigns/:campaignId", authUser, campaignController.getCampaignById);

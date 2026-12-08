@@ -157,6 +157,18 @@ const buildAdInsightsReport = ({ campaign, insights, leadDocs = [] }) => {
 // off hardcoded _ids, which stopped matching the moment the ad types were
 // re-seeded — see that helper for what broke.
 
+// Where an ad without its own website sends people: the advertiser's Facebook Page.
+const pageLinkFor = (pageId) => (pageId ? `https://www.facebook.com/${pageId}` : "http://fb.me/");
+// Call ads dial the business number (the same number the WhatsApp CTA uses).
+const callLinkFor = (businessData) => {
+  const phone = normalizeWhatsAppPhone(businessData?._effectiveWhatsApp || businessData?.whatsappNumber);
+  return phone ? `tel:+${phone}` : null;
+};
+const callToActionFor = (businessData, pageId) => {
+  const tel = callLinkFor(businessData);
+  return tel ? { type: "CALL_NOW", value: { link: tel } } : { type: "LEARN_MORE", value: { link: pageLinkFor(pageId) } };
+};
+
 const normalizeWhatsAppPhone = (raw) => {
   if (!raw) return null;
   const digits = String(raw).replace(/\D/g, "");
@@ -282,6 +294,11 @@ const buildMetaAdSetSchedule = (days, dayStartTime, dayEndTime) => {
     startMinute = 0;
     endMinute = 1440;
   }
+  // Meta takes whole hours only.
+  startMinute = Math.floor(startMinute / 60) * 60;
+  endMinute = Math.min(1440, Math.ceil(endMinute / 60) * 60);
+  // Every day, all day is no schedule at all (and a schedule needs a lifetime budget).
+  if (metaDays.length === 7 && startMinute === 0 && endMinute === 1440) return null;
 
   return [
     {
@@ -379,18 +396,27 @@ const resolveMetaAdSetConfig = ({
     };
   }
   if (adKind === AD_KIND.CALL) {
-    return { optimization_goal: "QUALITY_CALL", billing_event: "IMPRESSIONS", destination_type: null, promoted_object: { page_id: pageId } };
+    // Calls: Meta's call destination, so the ad's button dials the business.
+    return { optimization_goal: "QUALITY_CALL", billing_event: "IMPRESSIONS", destination_type: "PHONE_CALL", promoted_object: { page_id: pageId } };
   }
-  if (application_id) {
+  if (adKind === AD_KIND.APP || application_id) {
+    // The body's optimization_goal defaults to REACH, which app promotion refuses.
     return {
-      optimization_goal: optimization_goal || "APP_INSTALLS",
-      billing_event: billing_event || "IMPRESSIONS",
+      optimization_goal: "APP_INSTALLS",
+      billing_event: "IMPRESSIONS",
       destination_type: null,
-      promoted_object: {
-        application_id,
-        object_store_url: destinationUrl,
-      },
+      promoted_object: application_id ? { application_id, object_store_url: destinationUrl } : null,
     };
+  }
+  // Each objective takes its own goals; one taken from the client could be invalid for it.
+  if (adKind === AD_KIND.TRAFFIC || adKind === AD_KIND.SALES) {
+    return { optimization_goal: "LINK_CLICKS", billing_event: "IMPRESSIONS", destination_type: "WEBSITE", promoted_object: null };
+  }
+  if (adKind === AD_KIND.ENGAGEMENT) {
+    return { optimization_goal: "POST_ENGAGEMENT", billing_event: "IMPRESSIONS", destination_type: "ON_POST", promoted_object: null };
+  }
+  if (adKind === AD_KIND.AWARENESS) {
+    return { optimization_goal: "REACH", billing_event: "IMPRESSIONS", destination_type: null, promoted_object: null };
   }
   return {
     optimization_goal: optimization_goal || "REACH",
@@ -572,7 +598,37 @@ const createSafeTempMediaFilePath = (rawUrl, defaultExt = ".jpg") => {
 };
 
 const isLikelyVideoUrl = (url = "") =>
-  /\.(mp4|mov|webm|ogg|m3u8)(\?|$)/i.test(url) || /\/video\//i.test(String(url));
+  /\.(mp4|mov|m4v|3gp|webm|ogg|m3u8)(\?|$)/i.test(url) || /\/video\//i.test(String(url));
+
+// Meta processes an uploaded video before a creative may use it.
+const waitForMetaVideo = async (videoId, { tries = 40, everyMs = 15000 } = {}) => {
+  for (let i = 0; i < tries; i += 1) {
+    const { data } = await axios.get(`https://graph.facebook.com/v22.0/${videoId}`, {
+      params: { fields: "status", access_token: getMetaAccessToken() },
+      timeout: 20000,
+    });
+    const state = data?.status?.video_status;
+    if (state === "ready") return;
+    if (state === "error" || state === "expired") throw new Error("Meta could not process this video. Upload it again as an MP4.");
+    await new Promise((resolve) => setTimeout(resolve, everyMs));
+  }
+  throw new Error("Meta is temporarily still processing the video; the ad will be built on the next try.");
+};
+
+// Meta's preferred frame of an uploaded video, for video_data.image_url.
+const metaVideoThumbnail = async (videoId) => {
+  try {
+    const { data } = await axios.get(`https://graph.facebook.com/v22.0/${videoId}/thumbnails`, {
+      params: { access_token: getMetaAccessToken() },
+      timeout: 20000,
+    });
+    const list = Array.isArray(data?.data) ? data.data : [];
+    return (list.find((t) => t.is_preferred) || list[0])?.uri || null;
+  } catch (error) {
+    console.warn(`[video thumbnail] ${videoId}:`, error.response?.data?.error?.message || error.message);
+    return null;
+  }
+};
 
 async function checkFormCreateOrNot(businessId, adTypeId, internalCampiagnId) {
   try {
@@ -749,8 +805,10 @@ async function createFacebookCampaign(
   // Meta requires is_adset_budget_sharing_enabled when not using campaign budget (CBO).
   const payload = {
     name,
+    // Sales ads have no pixel or catalogue to optimise for, which OUTCOME_SALES needs; they run
+    // as traffic to the advertiser's link (same audience, same creative).
     objective:
-      outcomeType === "APP_INSTALLS" ? "OUTCOME_APP_PROMOTION" : outcomeType,
+      outcomeType === "APP_INSTALLS" ? "OUTCOME_APP_PROMOTION" : outcomeType === "OUTCOME_SALES" ? "OUTCOME_TRAFFIC" : outcomeType,
     access_token: process.env.systemUserAccessToken,
     status: "PAUSED",
     special_ad_categories: [],
@@ -980,8 +1038,8 @@ async function addCreativeImg(
         image_hash: hashKey,
         link: "http://fb.me/",
         message: primaryText || "Get your free quote today!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
       };
     } else if (adKind === AD_KIND.WHATSAPP) {
       const waLink = buildWhatsAppCtaLink(
@@ -995,22 +1053,19 @@ async function addCreativeImg(
         image_hash: hashKey,
         link: waLink,
         message: primaryText || "Get your free quote today!",
-        name: headline || "Your Headline Here",
-        description: caption || "Your Description Here",
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
       };
     } else if (adKind === AD_KIND.CALL) {
       obj = {
-        call_to_action: {
-          type: "LEARN_MORE",
-          value: { link: destinationUrl },
-        },
+        call_to_action: callToActionFor(businessData, page_id),
         image_hash: hashKey,
-        link: "http://fb.me/",
+        link: pageLinkFor(page_id),
         message: primaryText || "Get your free quote today!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
       };
-    } else if (advertisementType === "APP_INSTALLS") {
+    } else if (adKind === AD_KIND.APP) {
       obj = {
         call_to_action: {
           type: "INSTALL_MOBILE_APP",
@@ -1018,56 +1073,56 @@ async function addCreativeImg(
         },
         link: destinationUrl,
         message: primaryText || "Download our app now!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
         image_hash: hashKey,
       };
     } else if (kindFromAdvertisementType(advertisementType) === AD_KIND.TRAFFIC) {
       obj = {
         call_to_action: {
-          type: "SEE_MORE",
+          type: "LEARN_MORE", // SEE_MORE is deprecated
           value: { link: destinationUrl },
         },
         link: destinationUrl,
-        message: primaryText || "Limited-time offer! Buy now!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        message: primaryText || caption || undefined,
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
         image_hash: hashKey,
       };
-    } else if (advertisementType === "OUTCOME_SALES") {
+    } else if (adKind === AD_KIND.SALES) {
       obj = {
         call_to_action: {
-          type: "BUY_NOW",
+          type: "SHOP_NOW", // BUY_NOW is deprecated
           value: { link: destinationUrl },
         },
         link: destinationUrl,
-        message: primaryText || "Limited-time offer! Buy now!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        message: primaryText || caption || undefined,
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
         image_hash: hashKey,
       };
-    } else if (advertisementType === "OUTCOME_ENGAGEMENT") {
+    } else if (adKind === AD_KIND.ENGAGEMENT) {
       obj = {
         call_to_action: {
-          type: "LIKE_PAGE",
+          type: "LEARN_MORE",
           value: { link: destinationUrl },
         },
         link: destinationUrl,
-        message: primaryText || "Limited-time offer! Buy now!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        message: primaryText || caption || undefined,
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
         image_hash: hashKey,
       };
-    } else if (advertisementType === "OUTCOME_AWARENESS") {
+    } else if (adKind === AD_KIND.AWARENESS) {
       obj = {
         call_to_action: {
-          type: "SEE_MORE",
+          type: "LEARN_MORE", // SEE_MORE is deprecated
           value: { link: destinationUrl },
         },
         link: destinationUrl,
-        message: primaryText || "Limited-time offer! Buy now!",
-        name: headline || "Your Headline Here", // Headline (max 40 chars)
-        description: caption || "Your Description Here", // Description (optional, max 30 chars)
+        message: primaryText || caption || undefined,
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
         image_hash: hashKey,
       };
     }
@@ -1075,7 +1130,22 @@ async function addCreativeImg(
     // Meta rejects link_data without a link ("The link field is required"),
     // and every branch above is supposed to set one — this guarantees it even
     // if a new ad type lands here without its own destination.
-    if (!obj.link) obj.link = destinationUrl || "http://fb.me/";
+    // These branches compared the type against Meta objective names (OUTCOME_SALES...), which no
+    // ad type has, so sales, engagement and awareness ads had no creative at all and failed.
+    if (!obj) {
+      obj = {
+        call_to_action: { type: "LEARN_MORE", value: { link: destinationUrl || pageLinkFor(page_id) } },
+        image_hash: hashKey,
+        message: primaryText || caption || undefined,
+        name: headline || undefined, // no placeholder copy on a live ad
+        description: caption || undefined,
+      };
+    }
+    if (!obj.link) obj.link = destinationUrl || pageLinkFor(page_id);
+    // An ad type without a website (the app sends "") must still give its button somewhere to go.
+    if (obj.call_to_action?.value && "link" in obj.call_to_action.value && !obj.call_to_action.value.link) {
+      obj.call_to_action.value.link = obj.link;
+    }
     const objectStorySpec = { page_id, link_data: obj };
     const payload = {
       name: businessData.businessName,
@@ -1179,14 +1249,16 @@ async function addCreativeMultiImg(
     //   "82de4aa72782f852fee6edea6d536862",
     // ];
 
-    // Base structure for all ad types
+    // Base structure for all ad types. Lead, call and WhatsApp ads have no website: Meta still
+    // needs a link on the carousel and on every card.
+    const multiLink = destinationUrl || pageLinkFor(page_id);
     const baseAdStructure = {
       page_id: page_id, // Required for all ad types
       link_data: {
-        link: destinationUrl,
+        link: multiLink,
         child_attachments: imageHashes.map((hash) => ({
           image_hash: hash,
-          link: destinationUrl,
+          link: multiLink,
         })),
       },
     };
@@ -1247,10 +1319,7 @@ async function addCreativeMultiImg(
           message: primaryText || "Get your free quote today!",
           // name: "Your Main Headline", // Headline (max 40 chars)
           // description: "Your Main Description", // Description (max 30 chars, optional)
-          call_to_action: {
-            type: "LEARN_MORE",
-            value: { link: destinationUrl },
-          },
+          call_to_action: callToActionFor(businessData, page_id),
           child_attachments: baseAdStructure.link_data.child_attachments.map(
             (att) => ({
               ...att,
@@ -1260,7 +1329,7 @@ async function addCreativeMultiImg(
           ),
         },
       };
-    } else if (advertisementType === "APP_INSTALLS") {
+    } else if (adKind === AD_KIND.APP) {
       objectStorySpec = {
         ...baseAdStructure,
         link_data: {
@@ -1294,7 +1363,7 @@ async function addCreativeMultiImg(
           // description: "Your Main Description", // Description (max 30 chars, optional)
           call_to_action: {
             type: "LEARN_MORE", // "SEE_MORE" is deprecated
-            value: { link: destinationUrl },
+            value: { link: multiLink },
           },
           child_attachments: baseAdStructure.link_data.child_attachments.map(
             (att) => ({
@@ -1305,17 +1374,17 @@ async function addCreativeMultiImg(
           ),
         },
       };
-    } else if (advertisementType === "OUTCOME_SALES") {
+    } else if (adKind === AD_KIND.SALES) {
       objectStorySpec = {
         ...baseAdStructure,
         link_data: {
           ...baseAdStructure.link_data,
-          message: primaryText || "Limited-time offer! Buy now!",
+          message: primaryText || caption || undefined,
           // name: "Your Main Headline", // Headline (max 40 chars)
           // description: "Your Main Description", // Description (max 30 chars, optional)
           call_to_action: {
             type: "SHOP_NOW", // "BUY_NOW" is deprecated
-            value: { link: destinationUrl },
+            value: { link: multiLink },
           },
           child_attachments: baseAdStructure.link_data.child_attachments.map(
             (att) => ({
@@ -1326,7 +1395,7 @@ async function addCreativeMultiImg(
           ),
         },
       };
-    } else if (advertisementType === "OUTCOME_ENGAGEMENT") {
+    } else if (adKind === AD_KIND.ENGAGEMENT) {
       objectStorySpec = {
         ...baseAdStructure,
         link_data: {
@@ -1343,7 +1412,7 @@ async function addCreativeMultiImg(
           ),
         },
       };
-    } else if (advertisementType === "OUTCOME_AWARENESS") {
+    } else if (adKind === AD_KIND.AWARENESS) {
       objectStorySpec = {
         ...baseAdStructure,
         link_data: {
@@ -1353,7 +1422,7 @@ async function addCreativeMultiImg(
           //   description: "Your Main Description", // Description (max 30 chars, optional)
           call_to_action: {
             type: "LEARN_MORE",
-            value: { link: destinationUrl },
+            value: { link: multiLink },
           },
           child_attachments: baseAdStructure.link_data.child_attachments.map(
             (att) => ({
@@ -1362,6 +1431,16 @@ async function addCreativeMultiImg(
               description: caption || "Discover our brand!",
             }),
           ),
+        },
+      };
+    }
+    if (!objectStorySpec) {
+      objectStorySpec = {
+        ...baseAdStructure,
+        link_data: {
+          ...baseAdStructure.link_data,
+          message: primaryText || "Discover our brand!",
+          call_to_action: { type: "LEARN_MORE", value: { link: multiLink } },
         },
       };
     }
@@ -1420,8 +1499,11 @@ async function addCreativeVideo(
   // the thumbnail's path — so neither could be cleaned up afterwards.
   const tempFiles = [];
   let filePath;
+  let videoThumbnailUrl = null;
   try {
-    if (thambnail) {
+    // The app sent the video itself as the thumbnail; Meta refuses a video at /adimages and the
+    // whole ad failed. Only a picture is uploaded here; otherwise Meta's own frame is used below.
+    if (thambnail && !isLikelyVideoUrl(thambnail)) {
       const fileUrl = thambnail;
       filePath = createSafeTempMediaFilePath(fileUrl, ".jpg");
       tempFiles.push(filePath);
@@ -1492,12 +1574,13 @@ async function addCreativeVideo(
       );
 
       const uploadResponse = await axios.post(
-        `https://graph-video.facebook.com/v21.0/${metaAdAccountPath()}/advideos`,
+        `https://graph-video.facebook.com/v22.0/${metaAdAccountPath()}/advideos`,
         formdata,
         {
           headers: formdata.getHeaders(),
-          // maxContentLength: Infinity,
-          // maxBodyLength: Infinity
+          maxContentLength: Infinity,
+          maxBodyLength: Infinity,
+          timeout: 10 * 60 * 1000,
         },
       );
 
@@ -1510,13 +1593,25 @@ async function addCreativeVideo(
       }
       var videoId = uploadResponse.data.id;
       console.info("Video uploaded to Facebook successfully. ID:", videoId);
+
+      // A creative made before Meta finishes processing the video is refused, and video_data needs
+      // a picture: take Meta's preferred frame when the advertiser sent none.
+      await waitForMetaVideo(videoId);
+      // Thumbnails can lag the "ready" status by a few seconds.
+      for (let attempt = 0; !hashKey && !videoThumbnailUrl && attempt < 4; attempt += 1) {
+        if (attempt) await new Promise((resolve) => setTimeout(resolve, 10000));
+        videoThumbnailUrl = await metaVideoThumbnail(videoId);
+      }
+      if (!hashKey && !videoThumbnailUrl) {
+        throw new Error("Meta has temporarily not made a cover frame for this video yet; the ad will be built on the next try.");
+      }
     }
 
     // 3. Create video ad creative
     let videoData = {
       video_id: videoId,
-      message: primaryText || "Check out our video!",
-      title: headline || "Your Video Title", // Title (max 40 chars)
+      message: primaryText || caption || undefined,
+      title: headline || undefined, // Title (max 40 chars); no placeholder copy on a live ad
     };
 
     // The description the advertiser typed was accepted as a parameter and then
@@ -1527,50 +1622,16 @@ async function addCreativeVideo(
     // Only a thumbnail we actually uploaded. The hardcoded hash that used to
     // stand in here was a stranger's image on the advertiser's ad.
     if (hashKey) videoData.image_hash = hashKey;
+    else if (videoThumbnailUrl) videoData.image_url = videoThumbnailUrl;
 
-    // Add call-to-action based on advertisement type
-    switch (advertisementType) {
-      case "APP_INSTALLS":
-        videoData.call_to_action = {
-          type: "INSTALL_MOBILE_APP",
-          value: {
-            link: destinationUrl,
-          },
-        };
-        break;
-      case "OUTCOME_TRAFFIC":
-        videoData.call_to_action = {
-          type: "SEE_MORE",
-          value: {
-            link: destinationUrl,
-          },
-        };
-        break;
-      case "OUTCOME_SALES":
-        videoData.call_to_action = {
-          type: "BUY_NOW",
-          value: {
-            link: destinationUrl,
-          },
-        };
-        break;
-      case "OUTCOME_ENGAGEMENT":
-        videoData.call_to_action = {
-          type: "LIKE_PAGE",
-          value: {
-            link: destinationUrl,
-          },
-        };
-        break;
-      case "OUTCOME_AWARENESS":
-      default:
-        videoData.call_to_action = {
-          type: "LEARN_MORE",
-          value: {
-            link: destinationUrl,
-          },
-        };
-    }
+    // Add call-to-action based on what the ad does. Ads without a website (the app sends "")
+    // send people to the Page; an empty link is refused.
+    const videoLink = destinationUrl || pageLinkFor(page_id);
+    const videoCta = {
+      [AD_KIND.APP]: "INSTALL_MOBILE_APP",
+      [AD_KIND.SALES]: "SHOP_NOW",
+    }[adKind] || "LEARN_MORE";
+    videoData.call_to_action = { type: videoCta, value: { link: videoLink } };
 
     // Handle lead forms differently
     if (leadFormId) {
@@ -1591,12 +1652,7 @@ async function addCreativeVideo(
       };
     }
     if (adKind === AD_KIND.CALL) {
-      videoData.call_to_action = {
-        type: "LEARN_MORE",
-        value: {
-          link: destinationUrl,
-        },
-      };
+      videoData.call_to_action = callToActionFor(businessData, page_id);
     }
     const objectStorySpec = {
       page_id: page_id,
@@ -1612,7 +1668,7 @@ async function addCreativeVideo(
 
     // 4. Create the video ad creative
     const finalRes = await axios.post(
-      `https://graph.facebook.com/v21.0/${metaAdAccountPath()}/adcreatives`,
+      `https://graph.facebook.com/v22.0/${metaAdAccountPath()}/adcreatives`,
       payload,
     );
 
@@ -1696,11 +1752,22 @@ async function createFacebookAdSet(
       access_token: process.env.systemUserAccessToken,
     };
 
-    // Meta expects adset_schedule + pacing_type day_parting (never day_parting/"HH:MM")
+    // Meta expects adset_schedule + pacing_type day_parting (never day_parting/"HH:MM"), and
+    // only on a lifetime budget: with a daily budget the ad set is refused. The lifetime budget
+    // is the same money (daily budget x days), so the customer gets what they paid for.
     const schedule = buildMetaAdSetSchedule(days, dayStartTime, dayEndTime);
     if (schedule) {
       basePayload.adset_schedule = schedule;
       basePayload.pacing_type = ["day_parting"];
+      // Dates arrive as unix seconds (the app) or date strings.
+      const toMs = (v) => (/^\d+$/.test(String(v)) ? (Number(v) < 1e12 ? Number(v) * 1000 : Number(v)) : Date.parse(v));
+      const startMs = toMs(startDate);
+      const endMs = toMs(endDate);
+      const runDays = Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs
+        ? Math.max(1, Math.ceil((endMs - startMs) / 86400000)) // same rounding as the daily budget
+        : 1;
+      basePayload.lifetime_budget = Math.floor(Number(dailyBudget) * runDays);
+      delete basePayload.daily_budget;
     }
 
     if (destinationType) {
@@ -1857,7 +1924,17 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
       .findById(addTypeId)
       .session(session);
     if (!findAddTypeId) throw new Error("Invalid advertisement type");
-    const adKind = kindFromAdvertisementType(findAddTypeId.advertisementType);
+    // App-install delivery needs a Meta app id (promoted_object.application_id) plus the store
+    // link, or Meta refuses the ad set after the customer has paid. Without an app id the ad runs
+    // as link clicks to the store page, which Meta accepts. Both checks run before payment.
+    let advertisementTypeForMeta = findAddTypeId.advertisementType;
+    if (kindFromAdvertisementType(advertisementTypeForMeta) === AD_KIND.APP) {
+      if (!/^https?:\/\/\S+$/i.test(String(destinationUrl || "").trim())) {
+        throw new Error("Add your app's Play Store or App Store link to run an app ad.");
+      }
+      if (!String(aaplicationId || "").trim()) advertisementTypeForMeta = "WEBSITE_VISITORS";
+    }
+    const adKind = kindFromAdvertisementType(advertisementTypeForMeta);
 
     if (adKind === AD_KIND.LEAD_FORM && !businessData.pageAccessToken) {
       throw new Error(
@@ -1880,6 +1957,10 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
         "WhatsApp number is required. Enter a valid number on the ad form or save it on the business profile.",
       );
     }
+    // A call ad's button dials this number; without one Meta refuses the ad after payment.
+    if (adKind === AD_KIND.CALL && String(normalizeWhatsAppPhone(effectiveMobileNumber) || "").length < 10) {
+      throw new Error("A phone number is required for a call ad. Enter it on the ad form or save it on the business profile.");
+    }
 
     if (!Number.isFinite(Number(startDate)) || !Number.isFinite(Number(endDate)) || Number(endDate) <= Number(startDate)) throw new Error("Invalid campaign dates");
 
@@ -1889,7 +1970,7 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
       ? await planModel.findById(planId).session(session)
       : null;
     // Parse interest and location
-    const cleanedInterest = interest.replace(/\\/g, "");
+    const cleanedInterest = String(interest || "[]").replace(/\\/g, "");
     const parsedInterest = JSON.parse(cleanedInterest);
     const parsedLocation = await fixParseAndConvertLocationString(location);
     if (!parsedLocation || !hasUsableGeoTarget(parsedLocation)) {
@@ -1897,11 +1978,8 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
         "Target area is required. Select at least one location on the map and retry.",
       );
     }
-    if (!Array.isArray(parsedInterest) || !parsedInterest.length) {
-      throw new Error(
-        "At least one interest is required. Select interests and retry.",
-      );
-    }
+    // Interests are optional at Meta (broad targeting); the app lets people skip them, and this
+    // refusal came after they had already paid.
 
     let parsedDays = Array.isArray(days) ? days : [];
     if (typeof days === 'string') {
@@ -2056,6 +2134,9 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
       // Wallet payment: verify user has sufficient funds
       const currentUser = await userModel.findById(fid?.userId).session(session).lean();
       const currentWallet = Number(currentUser?.wallet) || 0;
+      // The app rounds the price it shows; the total here rounds up. A wallet holding exactly the
+      // shown price must not be refused over that rupee.
+      if (currentWallet < adCost && currentWallet >= adCost - 1) adCost = currentWallet;
       if (currentWallet < adCost) {
         throw new Error(
           `Insufficient wallet balance. Available: ₹${currentWallet.toLocaleString('en-IN')}, Required: ₹${adCost.toLocaleString('en-IN')}. Please top up your wallet or pay online.`
@@ -2129,7 +2210,7 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
 
     // Map DB types (LEADS / WHATSAPP_MESSAGES) → Meta OUTCOME_* objectives
     const outcomeType = mapAdvertisementTypeToMetaOutcome(
-      findAddTypeId?.advertisementType,
+      advertisementTypeForMeta,
     );
 
     // Create Facebook campaign
@@ -2183,7 +2264,7 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
             addTypeId,
             destinationUrl,
             caption,
-            findAddTypeId?.advertisementType,
+            advertisementTypeForMeta,
             internalCampaignData[0]?._id,
             headline,
             primaryText,
@@ -2197,7 +2278,7 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
               addTypeId,
               destinationUrl,
               caption,
-              findAddTypeId?.advertisementType,
+              advertisementTypeForMeta,
               internalCampaignData[0]?._id,
               headline,
               primaryText,
@@ -2205,15 +2286,16 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
           : type === "Video"
             ? await addCreativeVideo(
                 businessData,
-                primaryMedia,
+                // A mixed list must upload the video as the video, and a picture as its cover.
+                normalizedMedia.find((url) => isLikelyVideoUrl(url)) || primaryMedia,
                 businessData?.pageId,
                 externalCampiagnData.leadFormId,
                 addTypeId,
                 destinationUrl,
                 caption,
-                findAddTypeId?.advertisementType,
+                advertisementTypeForMeta,
                 internalCampaignData[0]?._id,
-                sanitizedThumbnail,
+                [sanitizedThumbnail, ...normalizedMedia].find((url) => url && !isLikelyVideoUrl(url)) || null,
                 headline,
                 primaryText,
               )
@@ -2247,9 +2329,11 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
     const requestedAgeMax = Number(ageRangeTo);
     const hasExplicitAdvantageSelection =
       typeof advantageAudienceEnabled === "boolean";
-    const isAdvantageAudienceActive =
+    // Meta refuses Advantage+ audience when the minimum age is above 25.
+    const advantageAllowed = (Number(ageRangeFrom) || 18) <= 25;
+    const isAdvantageAudienceActive = advantageAllowed && (
       (hasExplicitAdvantageSelection && advantageAudienceEnabled) ||
-      (!hasExplicitAdvantageSelection && requestedAgeMax === 65);
+      (!hasExplicitAdvantageSelection && requestedAgeMax === 65));
 
     const effectiveAgeMax =
       isAdvantageAudienceActive && Number.isFinite(requestedAgeMax)
@@ -2293,11 +2377,6 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
       })
       .filter(Boolean);
 
-    if (!interestList.length) {
-      throw new Error(
-        "At least one interest is required for targeting. Select interests and retry.",
-      );
-    }
 
     console.log('[GEO-TARGET] Sending to Meta Ads API:', JSON.stringify(parsedLocation, null, 2));
     const targetingBase = {
@@ -2308,7 +2387,7 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
         .map((g) => Number(g))
         .filter((g) => g === 1 || g === 2),
       // Meta requires interests under flexible_spec (top-level interests is invalid)
-      flexible_spec: [{ interests: interestList }],
+      ...(interestList.length ? { flexible_spec: [{ interests: interestList }] } : {}),
     };
 
     // `platforms` is Meta's user_os targeting (App Install ads), NOT the
@@ -2330,9 +2409,9 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
 
     if (typeof advantageAudienceEnabled === "boolean") {
       targeting.targeting_automation = {
-        advantage_audience: advantageAudienceEnabled ? 1 : 0,
+        advantage_audience: advantageAudienceEnabled && advantageAllowed ? 1 : 0,
       };
-      if (advantageAudienceEnabled) {
+      if (advantageAudienceEnabled && advantageAllowed) {
         targeting.age_max = Math.max(Number(targeting.age_max) || 0, 65);
       }
     }
@@ -2403,7 +2482,11 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
       targeting.facebook_positions = [];
       targeting.instagram_positions = [];
       if (isFacebookAdEnabled || (planData && planData?.facebookBudget > 0)) {
-        targeting.publisher_platforms.push("facebook", "audience_network");
+        // Post engagement and call ads cannot run on Audience Network.
+        targeting.publisher_platforms.push(
+          "facebook",
+          ...(adKind === AD_KIND.ENGAGEMENT || adKind === AD_KIND.CALL ? [] : ["audience_network"]),
+        );
         targeting.facebook_positions = ["feed"];
       }
       if (isInstaAdEnabled || (planData && planData?.instaBudget > 0)) {
@@ -4595,13 +4678,20 @@ exports.pusedAd = async (req, res) => {
       });
     }
 
+    const callerIsAdmin = (req.authUser || req.user)?.userType === "ADMIN";
+    // byAdmin means "set by hand": the clock in adsRunChecking leaves such an ad alone, so a
+    // customer's own pause is not undone at the next daily start time either.
     const patch = {
       status,
       byAdmin: true,
     };
+    // An admin's pause can only be lifted by an admin (see adCampaignAccess).
+    if (status === "PAUSED") patch.pausedByAdmin = callerIsAdmin;
+    if (status === "ACTIVE") patch.pausedByAdmin = false;
 
-    // When pausing, stamp endDate; when activating keep schedule as-is
-    if (status === "PAUSED" || status === "COMPLETED" || status === "DELETED") {
+    // Finishing stamps the end date. A pause keeps it: the ad set still ends then at Meta, and an
+    // end date in the past would make the scheduler complete the ad as soon as it is resumed.
+    if (status === "COMPLETED" || status === "DELETED") {
       patch.endDate = new Date().toUTCString();
     }
 

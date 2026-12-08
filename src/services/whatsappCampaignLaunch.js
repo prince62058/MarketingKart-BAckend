@@ -8,6 +8,8 @@ const whatsappTemplateService = require("./whatsappTemplateService");
 const whatsappCampaignModel = require("../models/whatsappCampaignModel");
 const whatsappAccountModel = require("../models/whatsappAccountModel");
 
+const SAMPLE_NUMBERS = new Set(["918765432109", "919876543210", "919123456789", "919822334455", "919811223344"]);
+
 class LaunchError extends Error {
   constructor(status, message, extra = {}) {
     super(message);
@@ -23,6 +25,7 @@ class LaunchError extends Error {
  */
 async function launchCampaign({ user, name, templateId, businessId = null, variableMapping, contacts, startAt = null, ratePerMinute = 60, source = null }) {
   let skippedOptedOut = 0;
+  let skippedSample = 0;
   let hold = null;
   let campaignStarted = false;
   try {
@@ -81,6 +84,16 @@ async function launchCampaign({ user, name, templateId, businessId = null, varia
       throw new LaunchError(400, "One-time passcode templates cannot be sent as a campaign.");
     }
 
+    // App builds up to 1.9.16 put these sample numbers into the list by themselves (Excel import and
+    // Paste). They belong to strangers: never message them or charge for them.
+    {
+      const { normalizePhone } = require("./whatsappContactService");
+      const before = contacts.length;
+      contacts = contacts.filter((c) => !SAMPLE_NUMBERS.has(normalizePhone(c.phone)));
+      skippedSample = before - contacts.length;
+      if (!contacts.length) throw new LaunchError(400, "These are sample numbers, not your customers. Add your customers' numbers and try again.", { skippedSample });
+    }
+
     // Contacts who opted out (replied STOP, or were unsubscribed in Contacts) are left out.
     const optedOut = await require("./whatsappOptService").optedOut(user._id, contacts.map((c) => c.phone));
     if (optedOut.size) {
@@ -89,6 +102,19 @@ async function launchCampaign({ user, name, templateId, businessId = null, varia
       contacts = contacts.filter((c) => !optedOut.has(normalizePhone(c.phone)));
       skippedOptedOut = before - contacts.length;
       if (!contacts.length) throw new LaunchError(400, "Every contact on this list has opted out of your messages.", { skippedOptedOut });
+    }
+
+    // Bare numbers get the name saved for them in Contacts, so {{1}} reads "Hi Asha", not a number.
+    const unnamed = contacts.filter((c) => !String(c.name || "").trim());
+    if (unnamed.length && unnamed.length <= 50000) {
+      const { normalizePhone } = require("./whatsappContactService");
+      const saved = await require("../models/whatsappContactModel")
+        .find({ userId: user._id, phone: { $in: [...new Set(unnamed.map((c) => normalizePhone(c.phone)).filter(Boolean))] }, name: { $nin: [null, ""] } })
+        .select("phone name").lean();
+      if (saved.length) {
+        const names = new Map(saved.map((row) => [row.phone, String(row.name).trim()]));
+        contacts = contacts.map((c) => (String(c.name || "").trim() ? c : { ...c, name: names.get(normalizePhone(c.phone)) || "" }));
+      }
     }
 
     let parsedVariableMapping = {};
@@ -205,7 +231,7 @@ async function launchCampaign({ user, name, templateId, businessId = null, varia
         : "Sending is busy right now. Nothing was charged; please try again in a minute.");
     }
 
-    return { campaign, enqueuedCount, skippedOptedOut };
+    return { campaign, enqueuedCount, skippedOptedOut, skippedSample };
   } catch (error) {
     if (hold && !campaignStarted) {
       await whatsappBilling.releaseHold(hold).catch(() => {});

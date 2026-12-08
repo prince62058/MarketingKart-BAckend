@@ -112,7 +112,10 @@ exports.createSubscription = async (req, res) => {
       });
     }
 
-    const monthlyAmount = computeMonthlyAmount(tier, addons, lock);
+    // The app prices LinkedIn / GMB for Starter whether they were picked as a platform or an add-on.
+    const paidAddons = [...new Set([...(Array.isArray(addons) ? addons : []), ...(Array.isArray(platforms) ? platforms : [])])]
+      .filter((name) => Object.prototype.hasOwnProperty.call(ADDON_PRICES, name));
+    const monthlyAmount = computeMonthlyAmount(tier, paidAddons, lock);
     if (!monthlyAmount) {
       return res.status(400).json({ success: false, message: "Could not compute plan amount" });
     }
@@ -149,7 +152,7 @@ exports.createSubscription = async (req, res) => {
       tier,
       platforms,
       goals,
-      addons,
+      addons: paidAddons,
       monthlyAmount,
       paymentMethod,
       managerId: manager?._id,

@@ -113,3 +113,26 @@ test("deleting a campaign refunds only messages that never went out and keeps se
   assert.ok(after > before, "the unsent message's hold came back");
   assert.ok(after - before < 1, "only one message's worth");
 });
+
+test("{{1}} gets the saved contact name for a bare number, else \"Customer\", never a number or a made-up name", { skip }, async () => {
+  const named = await require("../src/models/whatsappTemplateModel").create({ name: "hi_name", category: "UTILITY", language: "en", status: "APPROVED", createdBy: alice._id, bodyText: "Hi {{1}}, your order is ready", components: [{ type: "BODY", text: "Hi {{1}}, your order is ready" }] });
+  const { normalizePhone } = require("../src/services/whatsappContactService");
+  await require("../src/models/whatsappContactModel").create({ userId: alice._id, name: "Asha", phone: normalizePhone("9800001401") });
+  queued.length = 0;
+  const res = await h.call("POST", "/api/whatsapp/campaigns", { token, body: { name: "Names", templateId: String(named._id), phoneNumbers: ["9800001401", "9800001402"] } });
+  assert.equal(res.status, 201, res.text);
+  const rows = await Message().find({ campaignId: res.body.data._id }).sort({ recipientPhone: 1, to: 1, createdAt: 1 }).lean();
+  const bodies = rows.map((m) => m.textBody).sort();
+  assert.deepEqual(bodies, ["Hi Asha, your order is ready", "Hi Customer, your order is ready"]);
+});
+
+test("sample numbers an old app build adds by itself are never messaged or charged", { skip }, async () => {
+  const before = (await require("../src/models/userModel").findById(alice._id).lean()).whatsappWallet;
+  const onlySamples = await h.call("POST", "/api/whatsapp/campaigns", { token, body: { name: "Samples", templateId: String(tpl._id), phoneNumbers: ["+918765432109", "+919876543210"] } });
+  assert.equal(onlySamples.status, 400);
+  assert.equal((await require("../src/models/userModel").findById(alice._id).lean()).whatsappWallet, before);
+  const { id } = await launch(["+919811223344", "9800001501"]);
+  const to = (await Message().find({ campaignId: id }).lean()).map((m) => m.recipientPhone || m.to || m.phone);
+  assert.equal(to.length, 1);
+  assert.ok(String(to[0]).endsWith("9800001501"));
+});

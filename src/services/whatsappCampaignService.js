@@ -39,15 +39,33 @@ const parseContactsExcel = (fileBuffer) => {
   const workbook = XLSX.read(fileBuffer, { type: "buffer" });
   const sheetName = workbook.SheetNames[0];
   const sheet = workbook.Sheets[sheetName];
-  const rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+  let rows = XLSX.utils.sheet_to_json(sheet, { defval: "" });
+
+  // The number column may be called Phone, Mobile No, WhatsApp Number, Contact... and some sheets
+  // have no header row at all; then use the column where most cells are phone numbers.
+  const PHONE_HEADER = /^(phone|mobile|whatsapp|contact|cell|number)(\s*(no\.?|number|num|#))?$|^(phone|mobile|whatsapp|contact)\s*number$/i;
+  const keys = Object.keys(rows[0] || {});
+  let phoneKey = ["phone", "Phone", "PHONE", "mobile", "Mobile"].find((k) => keys.includes(k)) || keys.find((k) => PHONE_HEADER.test(String(k).trim()));
+  if (!phoneKey) {
+    const grid = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+    const width = Math.max(0, ...grid.map((r) => r.length));
+    let best = -1;
+    let bestHits = 0;
+    for (let col = 0; col < width; col += 1) {
+      const hits = grid.filter((r) => normalizePhone(r[col])).length;
+      if (hits > bestHits) { best = col; bestHits = hits; }
+    }
+    if (best >= 0 && bestHits >= Math.max(1, Math.ceil(grid.length / 2))) {
+      phoneKey = "phone";
+      rows = grid.map((r) => ({ phone: r[best] }));
+    }
+  }
 
   const contacts = [];
   const errors = [];
 
   rows.forEach((row, idx) => {
-    // Support both "phone" and "Phone" column headers
-    const rawPhone =
-      row.phone || row.Phone || row.PHONE || row.mobile || row.Mobile || "";
+    const rawPhone = phoneKey ? row[phoneKey] : "";
     const phone = normalizePhone(rawPhone);
 
     if (!phone) {
@@ -94,12 +112,12 @@ const parsePhoneNumbers = (phoneNumbers) => {
         ? {
             ...entry,
             phone,
-            name: String(entry.name || entry.fullName || `User ${idx + 1}`).trim(),
+            name: String(entry.name || entry.fullName || "").trim(),
             email: String(entry.email || "").trim(),
           }
         : {
             phone,
-            name: `User ${idx + 1}`,
+            name: "",
           };
 
     contacts.push(normalizedContact);
@@ -138,8 +156,9 @@ const resolveVariables = (contact, variableMapping) => {
         resolved[pos] = String(contact[rawVal]);
       } else if (rawVal) {
         resolved[pos] = rawVal;
-      } else if (pos === "1" && contact.name) {
-        resolved[pos] = String(contact.name);
+      } else if (pos === "1") {
+        // {{1}} is the customer's name; never put their phone number (or a made-up name) there.
+        resolved[pos] = String(contact.name || "Customer");
       } else if (contact.phone) {
         resolved[pos] = String(contact.phone);
       } else {
@@ -155,15 +174,15 @@ const resolveVariables = (contact, variableMapping) => {
         const val = fieldName.value || fieldName.val || "";
         if (val && contact[val]) resolved[pos] = String(contact[val]);
         else if (val) resolved[pos] = String(val);
-        else resolved[pos] = String(contact.name || contact.phone || "Customer");
+        else resolved[pos] = String(pos === "1" ? contact.name || "Customer" : contact.name || contact.phone || "Customer");
       } else {
         const field = String(fieldName || "").trim();
         if (field && contact[field] !== undefined && contact[field] !== "") {
           resolved[pos] = String(contact[field]);
         } else if (field) {
           resolved[pos] = field;
-        } else if (pos === "1" && contact.name) {
-          resolved[pos] = String(contact.name);
+        } else if (pos === "1") {
+          resolved[pos] = String(contact.name || "Customer");
         } else {
           resolved[pos] = String(contact.phone || "Customer");
         }
@@ -172,7 +191,7 @@ const resolveVariables = (contact, variableMapping) => {
   }
 
   // Safety fallbacks if any expected numeric positions are still undefined
-  if (!resolved["1"]) resolved["1"] = String(contact.name || contact.phone || "Customer");
+  if (!resolved["1"]) resolved["1"] = String(contact.name || "Customer");
   if (!resolved["2"]) resolved["2"] = String(contact.phone || "12345");
 
   return resolved;

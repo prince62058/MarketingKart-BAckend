@@ -411,7 +411,8 @@ exports.purchasePlan = async (req, res) => {
     const { planId } = req.body;
     const userId = req.user._id;
 
-    const plan = await WhatsAppPlan.findById(planId);
+    // An old app build can send a made-up id such as "plan_starter"; answer that plainly.
+    const plan = mongoose.isValidObjectId(planId) ? await WhatsAppPlan.findById(planId) : null;
     if (!plan || plan.disable) throw new Error("Plan not found or disabled");
     if (!(plan.price > 0)) throw new Error("Free plans are not available");
     const quote = planCatalog.cycleQuote(plan, req.body.cycle);
