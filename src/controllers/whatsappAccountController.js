@@ -61,6 +61,8 @@ const buildAccountResponse = (account) => ({
   codeVerificationStatus: account.codeVerificationStatus || null,
   businessName: account.businessName || null,
   connectedVia: account.connectedVia || "MANUAL",
+  // When this number was first connected (the panel shows it as "Connected on").
+  createdAt: account.createdAt || null,
   onboardingMode: account.onboardingMode || 'NEW_OR_MIGRATE',
   billingMode: account.billingMode === 'CUSTOMER' ? 'CUSTOMER' : 'PLATFORM',
   coexistenceSync: account.onboardingMode === 'BUSINESS_APP' ? {

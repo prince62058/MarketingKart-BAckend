@@ -32,12 +32,14 @@ const getAllTemplates = async ({
   createdBy,
   wabaId,
   isAdmin = false,
+  limit: wanted = 20,
 }) => {
   const query = buildAccessQuery({ businessId, createdBy, isAdmin, wabaId });
   if (status) query.status = status;
-  if (search) query.name = { $regex: search, $options: "i" };
+  if (search) query.name = { $regex: require("../helpers/escapeRegex")(String(search).slice(0, 60)), $options: "i" };
 
-  const limit = 20;
+  // Pickers ask for every template at once; a WABA holds at most a few hundred.
+  const limit = Math.min(Math.max(parseInt(wanted, 10) || 20, 1), 250);
   const skip = (page - 1) * limit;
 
   const [data, total] = await Promise.all([

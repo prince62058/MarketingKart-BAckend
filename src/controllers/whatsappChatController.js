@@ -64,7 +64,8 @@ exports.getConversations = async (req, res) => {
   try {
     const { search } = req.query;
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
-    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 50);
+    // Up to 500 rows: the dashboard counts recent chats from one page.
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 500);
     const skip = (page - 1) * limit;
 
     // Find all businesses owned by the current user

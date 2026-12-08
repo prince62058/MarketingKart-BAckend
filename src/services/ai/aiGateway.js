@@ -61,6 +61,16 @@ class AiError extends Error {
   }
 }
 
+// A provider's own error (a bad or rotated key gives 401/403, an outage 5xx) is the server's problem,
+// never the caller's: it must not reach the panel as a 401, which would sign the customer out.
+function forClient(error) {
+  if (error instanceof AiError) return error;
+  const busy = [429, 529].includes(Number(error?.status)); // 529: Anthropic is overloaded
+  const out = new AiError(busy ? 429 : 502, busy ? "The AI is busy right now. Please try again in a minute." : "The AI could not answer. Please try again.", busy ? "provider_busy" : "provider_error");
+  out.cause = error;
+  return out;
+}
+
 const num = (v, d) => (Number.isFinite(Number(v)) && String(v).trim() !== "" ? Number(v) : d);
 
 function providerMode() {
@@ -350,11 +360,11 @@ async function complete(req, clients = {}) {
       return { ...out, provider: "openai", costUsd };
     } catch (error) {
       if (!injectedOpenAI) await record({ userId, feature: req.feature, provider: "openai", model: req.legacy?.model || "gpt-4o-mini", ok: false, error: String(error.message || error).slice(0, 300) });
-      throw error;
+      throw forClient(error);
     }
   }
 
-  if (claudeProblem) throw claudeProblem;
+  if (claudeProblem) throw forClient(claudeProblem);
   if (Array.isArray(req.tools) && req.tools.length) throw new AiError(503, "This AI feature runs on Claude, which is not set up on the server", "needs_claude");
   throw new AiError(503, "AI is not configured on the server", "not_configured");
 }

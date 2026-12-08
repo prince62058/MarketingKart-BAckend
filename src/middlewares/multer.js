@@ -123,7 +123,9 @@ const uploadExcel = multer({
       cb(error, false);
     }
   },
-  limits: { fileSize: 10 * 1024 * 1024 }, // 10MB
+  // fieldSize: campaigns send their audience as a JSON text field next to the file. busboy's 1 MB
+  // default stops near 20k numbers, well under the 50k a campaign may reach.
+  limits: { fileSize: 10 * 1024 * 1024, fieldSize: 20 * 1024 * 1024 }, // 10MB file
 });
 
 exports.uploadExcel = uploadExcel;
@@ -137,6 +139,8 @@ const uploadWhatsAppMedia = multer({
         folderPath += "/IMAGE";
       } else if (file.mimetype.startsWith("video")) {
         folderPath += "/VIDEO";
+      } else if (file.mimetype.startsWith("audio")) {
+        folderPath += "/AUDIO";
       } else {
         folderPath += "/DOCUMENT";
       }
@@ -154,6 +158,12 @@ const uploadWhatsAppMedia = multer({
       "video/mp4",
       "video/3gpp",
       "video/quicktime",
+      // Audio (the formats WhatsApp accepts for audio messages)
+      "audio/aac",
+      "audio/mpeg",
+      "audio/mp4",
+      "audio/ogg",
+      "audio/amr",
       // Documents
       "application/pdf",
       "application/msword",
@@ -167,7 +177,7 @@ const uploadWhatsAppMedia = multer({
       cb(null, true);
     } else {
       const error = new Error(
-        "Unsupported file type. Allowed: JPG, PNG, WEBP, MP4, 3GP, PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX",
+        "Unsupported file type. Allowed: JPG, PNG, WEBP, MP4, 3GP, AAC, MP3, M4A, OGG, AMR, PDF, DOC, DOCX, XLS, XLSX, PPT, PPTX",
       );
       error.status = 400;
       cb(error, false);

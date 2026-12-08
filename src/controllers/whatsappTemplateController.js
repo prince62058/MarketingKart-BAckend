@@ -188,7 +188,10 @@ exports.createTemplate = async (req, res) => {
             return res.status(400).json({ success: false, message: typeErr.message });
           }
         } else {
-          const headerExamples = generateExampleValues(usableHeaderText);
+          // The owner's own sample values when the panel sends one per variable; ours otherwise.
+          const generated = generateExampleValues(usableHeaderText);
+          const given = Array.isArray(req.body.exampleHeaderValues) ? req.body.exampleHeaderValues.map((v) => String(v ?? "").trim()) : [];
+          const headerExamples = given.length === generated.length && given.every(Boolean) ? given : generated;
           if (headerExamples.length > 0) {
             headerComponent.example = { header_text: headerExamples };
           }
@@ -448,7 +451,7 @@ exports.createTemplate = async (req, res) => {
 
 exports.getAllTemplates = async (req, res) => {
   try {
-    const { page = 1, search = "", status = "", businessId } = req.query;
+    const { page = 1, search = "", status = "", businessId, limit } = req.query;
     const account = await whatsappAccountModel.findOne({ userId: req.user._id, status: "CONNECTED" });
     // Opening the list asks WhatsApp again, so a template moves from Pending to Approved
     // without a separate Sync tap.
@@ -471,6 +474,7 @@ exports.getAllTemplates = async (req, res) => {
       createdBy: req.user._id,
       wabaId: account?.wabaId || null,
       isAdmin: req.user.userType === "ADMIN",
+      limit,
     });
     return res.status(200).json({ success: true, ...result });
   } catch (error) {

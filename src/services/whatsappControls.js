@@ -52,10 +52,11 @@ const MENU_PATHS = new Set(MENU.map((m) => m.path));
 // A suspended customer can still see why, pay, renew and ask for help.
 const SUSPENDED_ALLOWED = [
   "/whatsapp/panel-config", "/whatsapp/wallet", "/whatsapp/subscription", "/whatsapp/plans", "/whatsapp/pricing",
-  "/whatsapp/support", "/whatsapp/account-menu",
+  "/whatsapp/support", "/whatsapp/account-menu", "/whatsapp/notifications",
 ];
-// Read-only while suspended: the panel still shows which number is connected.
-const SUSPENDED_READ = ["/whatsapp/account", "/whatsapp/stats"];
+// Read-only while suspended: the panel still shows which number is connected, and the brand
+// list it needs to open at all.
+const SUSPENDED_READ = ["/whatsapp/account", "/whatsapp/stats", "/whatsapp/panel/brands"];
 
 // Callbacks from Meta, payment providers and stores carry no customer token and are never guarded.
 const NEVER_GUARDED = ["/whatsapp/webhook", "/whatsapp/meta/callback", "/whatsapp/developer/payment-events", "/webhooks/"];

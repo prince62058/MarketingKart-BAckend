@@ -221,13 +221,14 @@ exports.getWalletBalance = async (req, res) => {
 exports.getTransactions = async (req, res) => {
   try {
     const { page = 1, userId, type, mode, search } = req.query;
-    const limit = 20;
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 500);
     const query = {};
 
     if (userId) {
       if (!isAdminUser(req.user)) {
         return res.status(403).json({ success: false, message: "Not authorized to view another user's transactions" });
       }
+      if (!mongoose.Types.ObjectId.isValid(userId)) return res.status(400).json({ success: false, message: "Invalid userId" });
       query.userId = userId;
     } else {
       query.userId = req.user._id;
@@ -237,7 +238,9 @@ exports.getTransactions = async (req, res) => {
     if (search) query.transactionId = { $regex: require("../helpers/escapeRegex")(search), $options: "i" };
 
     const skip = (parseInt(page) - 1) * limit;
-    const [data, total] = await Promise.all([
+    // Lifetime totals for the wallet cards, whatever page is shown.
+    const owner = new mongoose.Types.ObjectId(String(query.userId));
+    const [data, total, sums] = await Promise.all([
       WhatsAppTransaction.find(query)
         .populate("userId", "name email mobile")
         .populate("planId", "title price")
@@ -245,12 +248,16 @@ exports.getTransactions = async (req, res) => {
         .skip(skip)
         .limit(limit),
       WhatsAppTransaction.countDocuments(query),
+      WhatsAppTransaction.aggregate([{ $match: { userId: owner } }, { $group: { _id: "$type", amount: { $sum: "$amount" } } }]),
     ]);
+    const summary = { credited: 0, debited: 0 };
+    for (const s of sums) summary[s._id === "DEBIT" ? "debited" : "credited"] += Number(s.amount) || 0;
 
     return res.status(200).json({
       success: true,
       data,
       total,
+      summary,
       totalPages: Math.ceil(total / limit) || 1,
       currentPage: parseInt(page),
     });

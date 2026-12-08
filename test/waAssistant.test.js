@@ -203,7 +203,8 @@ test("the gateway sends tools to Claude, returns its blocks, and never falls bac
   const failing = { messages: { create: async () => { throw Object.assign(new Error("overloaded"), { status: 529 }); } }, beta: { messages: { create: async () => { throw Object.assign(new Error("overloaded"), { status: 529 }); } } } };
   let openaiCalled = false;
   const openai = { chat: { completions: { create: async () => { openaiCalled = true; return { choices: [{ message: { content: "x" } }] }; } } } };
-  await assert.rejects(ai.complete({ feature: "wa_assistant", system: "s", claudeMessages: [{ role: "user", content: "hi" }], tools: tools.TOOLS }, { anthropic: failing, openai }), /overloaded/);
+  // The caller gets a plain "busy" error, never the provider's own status; the original stays as the cause.
+  await assert.rejects(ai.complete({ feature: "wa_assistant", system: "s", claudeMessages: [{ role: "user", content: "hi" }], tools: tools.TOOLS }, { anthropic: failing, openai }), (e) => e.status === 429 && /overloaded/.test(e.cause?.message));
   assert.equal(openaiCalled, false);
   await assert.rejects(ai.complete({ feature: "wa_assistant", system: "s", messages: [{ role: "user", content: "hi" }], tools: tools.TOOLS }, { openai }), /runs on Claude/);
 });
@@ -269,4 +270,13 @@ test("propose_campaign: an approved template to the subscribed contacts of the o
   await assert.rejects(run({ sendAt: new Date(Date.now() - 60000).toISOString() }), /5 minutes/);
   const media = await m.Template.create({ name: `media_${Date.now()}`, language: "en", category: "MARKETING", bodyText: "Look!", headerType: "IMAGE", status: "APPROVED", createdBy: a.owner._id, wabaId: a.account.wabaId });
   await assert.rejects(run({ templateId: String(media._id), variables: {} }), /launch it from Campaigns/);
+});
+
+test("a bad provider key comes back as 502, not as a 401 that would sign the customer out", { skip }, async () => {
+  const ai = require("../src/services/ai/aiGateway");
+  const badKey = { messages: { create: async () => { throw Object.assign(new Error("invalid x-api-key"), { status: 401 }); } }, beta: { messages: { create: async () => { throw Object.assign(new Error("invalid x-api-key"), { status: 401 }); } } } };
+  await assert.rejects(
+    ai.complete({ feature: "wa_assistant", system: "s", claudeMessages: [{ role: "user", content: "hi" }], tools: [{ name: "t", description: "d", input_schema: { type: "object", properties: {} } }] }, { anthropic: badKey }),
+    (e) => e.status === 502 && !/x-api-key/.test(e.message) && /x-api-key/.test(e.cause?.message),
+  );
 });
