@@ -34,6 +34,19 @@ router.use(async (req, res, next) => {
   catch (error) { res.status(error.status || 500).json({success:false,message:error.message}); }
 });
 router.get("/account", ctrl.apiAccount);
+// Start a contact on a drip campaign whose trigger is API: { phone, name? }.
+router.post("/drips/:id/enroll", async (req, res) => {
+  if (req.apiKey.access === "read") return res.status(403).json({ success: false, message: "This project key is read-only" });
+  const drips = require("../services/whatsappDripService");
+  try {
+    await require("../services/whatsappControls").check(req.user._id, "drip");
+    res.json({ success: true, data: await drips.enrollFromApi(req.user._id, req.params.id, req.body || {}) });
+  } catch (error) {
+    if (error instanceof drips.DripError || error.status) return res.status(error.status).json({ success: false, ...(error.code ? { code: error.code } : {}), message: error.message });
+    console.error("[public api] drip enroll:", error.message);
+    res.status(500).json({ success: false, message: "Something went wrong. Try again." });
+  }
+});
 router.get("/templates", ctrl.apiTemplates);
 router.get("/messages", ctrl.apiMessages);
 router.get("/messages/:id", ctrl.apiMessage);

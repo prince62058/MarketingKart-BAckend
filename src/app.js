@@ -233,6 +233,8 @@ app.use("/api", require("./routes/whatsappContactRoute"));
 app.use("/api", require("./routes/whatsappBusinessProfileRoute"));
 app.use("/api", require("./routes/whatsappLinkRoute"));
 app.use("/api", require("./routes/whatsappAutomationRoute"));
+app.use("/api", require("./routes/whatsappScheduleRoute"));
+app.use("/api", require("./routes/whatsappOptRoute"));
 app.use("/api", require("./routes/whatsappIntegrationRoute").settings);
 app.use("/api", require("./routes/whatsappSupportRoute"));
 app.use("/api/whatsapp/chat", require("./routes/whatsappChatRoute"));

@@ -3,6 +3,7 @@ const whatsappBilling = require("../services/whatsappBillingService");
 const whatsappTemplateService = require("../services/whatsappTemplateService");
 const whatsappCampaignModel = require("../models/whatsappCampaignModel");
 const whatsappAccountModel = require("../models/whatsappAccountModel");
+const { LaunchError, launchCampaign } = require("../services/whatsappCampaignLaunch");
 const OpenAI = require("openai");
 
 function getOpenAI() {
@@ -26,8 +27,6 @@ exports.quoteCampaign = async (req, res) => {
 };
 
 exports.createCampaign = async (req, res) => {
-  let hold = null;
-  let campaignStarted = false;
   try {
     const {
       name,
@@ -94,209 +93,41 @@ exports.createCampaign = async (req, res) => {
       });
     }
 
-    const connectedAccount = await whatsappAccountModel.findOne({
-      userId: req.user._id,
-      status: "CONNECTED",
-    }).select("_id phoneNumber phoneNumberId wabaId verifiedName");
-
-    if (!connectedAccount?.phoneNumberId || !connectedAccount?.wabaId) {
-      return res.status(403).json({
-        success: false,
-        message: "WhatsApp account not connected. Please connect and verify your Meta WhatsApp number first.",
-      });
-    }
-
-    // Meta developer "Test Number" can only message up to 5 pre-approved recipients
-    // (error 131030). Block campaigns until a real business number is connected.
-    const isMetaSandboxTestNumber = (() => {
-      const name = String(connectedAccount.verifiedName || "").trim().toLowerCase();
-      const phone = String(connectedAccount.phoneNumber || "").replace(/\s+/g, "");
-      return (
-        name === "test number" ||
-        /\+?1555-?664/.test(phone) ||
-        connectedAccount.phoneNumberId === "1281600561703344"
-      );
-    })();
-
-    if (isMetaSandboxTestNumber) {
-      return res.status(400).json({
-        success: false,
-        code: "META_TEST_NUMBER",
-        message:
-          "Your WhatsApp is connected to Meta's Test Number. It can only message numbers added in Meta Developer Console → WhatsApp → API Setup → Manage phone number list. Connect your real business WhatsApp number to send campaigns.",
-      });
-    }
-
-    const template = await whatsappTemplateService.getTemplateById(templateId);
-    if (!template) {
-      return res.status(404).json({ success: false, message: "Template not found" });
-    }
-
-    if (
-      req.user.userType !== "ADMIN" &&
-      template.createdBy &&
-      template.createdBy.toString() !== req.user._id.toString()
-    ) {
-      return res.status(403).json({
-        success: false,
-        message: "You are not allowed to use this template",
-      });
-    }
-
-    const headerFormat = String(template.headerType || "").toUpperCase();
-    if (["IMAGE", "VIDEO", "DOCUMENT"].includes(headerFormat) && !/^https:\/\//i.test(String(template.headerMediaUrl || ""))) {
-      return res.status(400).json({
-        success: false,
-        message: "This template needs a public https photo, video or file before it can be sent.",
-      });
-    }
-
-    if (template.status !== "APPROVED") {
-      return res.status(400).json({
-        success: false,
-        message: `Template is ${template.status}. Only APPROVED templates can be used.`,
-      });
-    }
-
-    // A one-time passcode carries a code made for one person; it is never a campaign message.
-    if (template.category === "AUTHENTICATION" || template.templateType === "OTP") {
-      return res.status(400).json({
-        success: false,
-        message: "One-time passcode templates cannot be sent as a campaign.",
-      });
-    }
-
-    let parsedVariableMapping = {};
-    if (variableMapping) {
-      try {
-        parsedVariableMapping =
-          typeof variableMapping === "string" ? JSON.parse(variableMapping) : variableMapping;
-      } catch {
-        parsedVariableMapping = {};
-      }
-    }
-
-    // --- Subscription & Limit Enforcement (Bypass for ADMIN) ---
-    if (req.user.userType !== "ADMIN") {
-      const WhatsAppSubscription = require("../models/whatsappSubscriptionModel");
-      const activeSub = await WhatsAppSubscription.findOne({
-        userId: req.user._id,
-        status: "ACTIVE",
-        endDate: { $gt: new Date() }
-      }).populate("planId");
-
-      if (!activeSub || !activeSub.planId) {
-        return res.status(403).json({
-          success: false,
-          message: "No active WhatsApp plan. Please purchase a plan to send campaigns."
-        });
-      }
-
-      const plan = activeSub.planId;
-
-      // 1. Check Contact Limit (per campaign)
-      if (contacts.length > plan.contactLimit) {
-        return res.status(403).json({
-          success: false,
-          message: `Plan limit exceeded: Your current plan allows up to ${plan.contactLimit} contacts per campaign.`
-        });
-      }
-
-      // 2. Check Campaign Limit (per billing cycle)
-      const campaignsThisCycle = await whatsappCampaignModel.countDocuments({
-        createdBy: req.user._id,
-        createdAt: { $gte: activeSub.startDate, $lte: activeSub.endDate }
-      });
-
-      if (campaignsThisCycle >= plan.campaignLimit) {
-        return res.status(403).json({
-          success: false,
-          message: `Plan limit exceeded: You have reached your limit of ${plan.campaignLimit} campaigns for this billing cycle.`
-        });
-      }
-    }
-    // ----------------------------------------
-
-    // Super-admin limits for this customer: campaign size and send speed.
-    const caps = await require("../services/whatsappControls").limitsFor(req.user._id);
-    if (caps.maxCampaignContacts.value && contacts.length > caps.maxCampaignContacts.value) {
-      return res.status(403).json({
-        success: false,
-        message: `Your account can send a campaign to at most ${caps.maxCampaignContacts.value.toLocaleString("en-IN")} contacts. Split the list or contact support.`,
-      });
-    }
-    if (caps.campaignRatePerMinute.value) ratePerMinute = Math.min(ratePerMinute, caps.campaignRatePerMinute.value);
-    // Message limits: refuse up front rather than failing half-way through the list.
-    if ((caps.dailyMessages.value || caps.monthlyMessages.value) && connectedAccount?.phoneNumberId && !startAt) {
-      const guard = require("../services/whatsappSendGuard");
-      const checks = [
-        [caps.dailyMessages.value, () => guard.sentToday(connectedAccount.phoneNumberId), "today"],
-        [caps.monthlyMessages.value, () => guard.sentThisMonth(connectedAccount.phoneNumberId), "this month"],
-      ];
-      for (const [limit, used, when] of checks) {
-        if (!limit) continue;
-        const left = Math.max(0, limit - (await used()).count);
-        if (contacts.length > left) {
-          return res.status(429).json({
-            success: false,
-            message: `Your message limit allows ${left.toLocaleString("en-IN")} more message${left === 1 ? "" : "s"} ${when}, but this campaign has ${contacts.length.toLocaleString("en-IN")} contacts. Send to fewer contacts or ask MarketingKart to raise the limit.`,
-          });
-        }
-      }
-    }
-
-    const billCategory = whatsappBilling.categoryOf(template);
-    if (req.user.userType !== "ADMIN") {
-      hold = await whatsappBilling.reserveCampaign({
-        userId: req.user._id,
-        category: billCategory,
-        count: contacts.length,
-      });
-    }
-
-    // Create campaign record
-    const campaign = await whatsappCampaignService.createCampaign({
-      name,
-      templateId,
-      businessId: businessId || null,
-      createdBy: req.user._id,
-      variableMapping: parsedVariableMapping,
-      totalContacts: contacts.length,
-      status: startAt ? "SCHEDULED" : "QUEUED",
-      scheduledAt: startAt,
-      sendRatePerMinute: ratePerMinute,
-      "stats.queued": contacts.length,
-    });
-    campaignStarted = true;
-
-    // Enqueue all messages
-    const enqueuedCount = await whatsappCampaignService.enqueueCampaignMessages(
-      campaign,
-      contacts,
-      template,
-      {
+    // Every check (number, template, plan, limits, wallet hold) and the queue live in one place,
+    // shared with scheduled Reminders.
+    let launched;
+    try {
+      launched = await launchCampaign({
+        user: req.user,
+        name,
+        templateId,
+        businessId,
+        variableMapping,
+        contacts,
         startAt,
         ratePerMinute,
-        billingSources: hold ? hold.sources : [],
-        sellPaise: hold ? hold.sellPaise : 0,
-        billCategory,
+      });
+    } catch (error) {
+      if (error instanceof LaunchError) {
+        return res.status(error.status).json({ success: false, ...error.extra, message: error.message });
       }
-    );
+      throw error;
+    }
+    const { campaign, enqueuedCount, skippedOptedOut = 0 } = launched;
+    const optNote = skippedOptedOut ? ` (${skippedOptedOut} opted-out contact${skippedOptedOut === 1 ? "" : "s"} left out)` : "";
 
     return res.status(201).json({
       success: true,
       message: startAt
-        ? `Campaign scheduled — ${enqueuedCount} messages will start sending at ${startAt.toLocaleString("en-IN")}`
-        : `Campaign created — ${enqueuedCount} messages queued`,
+        ? `Campaign scheduled — ${enqueuedCount} messages will start sending at ${startAt.toLocaleString("en-IN")}${optNote}`
+        : `Campaign created — ${enqueuedCount} messages queued${optNote}`,
       data: campaign,
       totalContacts: enqueuedCount,
       skipped: contacts.length - enqueuedCount,
+      skippedOptedOut,
       parseErrors: errors,
     });
   } catch (error) {
-    if (hold && !campaignStarted) {
-      await whatsappBilling.releaseHold(hold).catch(() => {});
-    }
     console.error("[Campaign] createCampaign error:", error.message);
     return res.status(error.status || 500).json({ success: false, message: error.message });
   }

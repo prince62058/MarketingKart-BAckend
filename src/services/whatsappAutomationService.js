@@ -326,6 +326,19 @@ async function sendRule(rule, { account, conversation }) {
 async function handleInbound({ userId, conversation, msg, textBody, flowReply } = {}, { now = new Date() } = {}) {
   try {
     if (!userId || !conversation?._id) return { replied: false };
+    if (textBody && !flowReply && conversation.customerPhone) {
+      // STOP / START: unsubscribe or subscribe again, with the owner's reply. Nothing else answers it.
+      const opted = await require("./whatsappOptService").handleInbound({ userId, conversation, text: textBody });
+      if (opted) return { replied: true, opted: opted.action };
+      // Drip campaigns: a trigger word puts the customer on a drip, an exit word takes them off.
+      // Runs even when a person has taken over the chat; it never throws.
+      void require("./whatsappDripService").handleInbound({
+        userId,
+        phone: conversation.customerPhone,
+        name: conversation.customerName,
+        text: textBody,
+      });
+    }
     // The chat was handed to a person: automations stay out of it.
     if (conversation.isBotActive === false) return { replied: false };
     const rules = await Automation.find({ userId, kind: { $in: ["autoresponder", "chatbot"] }, status: true }).lean();

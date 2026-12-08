@@ -79,6 +79,13 @@ async function initializeBackgroundTasks() {
             console.error("❌ Failed to start CRM sync:", error.message);
         }
 
+        // WhatsApp drip campaign steps and scheduled reminders, every minute
+        try {
+            require("../services/whatsappAutomationScheduler").startAutomationScheduler();
+        } catch (error) {
+            console.error("❌ Failed to start drip & reminder scheduler:", error.message);
+        }
+
         console.log("✅ Background tasks initialized successfully.");
     } catch (error) {
         console.error("❌ Failed to initialize background tasks:", error);
