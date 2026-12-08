@@ -55,7 +55,9 @@ exports.createOrder = async (req, res) => {
       currency: "INR",
       receipt: `wa_${Date.now()}`,
     });
-    return res.status(201).json({ success: true, order });
+    // The key id is public. Sending it with the order means the panel always opens checkout
+    // with the same Razorpay account that created the order (live or test, as the server is set).
+    return res.status(201).json({ success: true, order, key: process.env.RAZORPAY_KEY_ID });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
