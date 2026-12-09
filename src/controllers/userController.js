@@ -93,6 +93,9 @@ const isUserInBusiness = async (userId) => {
 const PRIVATE_USER_FIELDS = [
   "otp",
   "otp2",
+  "adminOtp",
+  "adminOtpIssuedAt",
+  "adminOtpStatus",
   "otpExpiresAt",
   "otpAttempts",
   "otpWindowStart",
@@ -551,7 +554,7 @@ exports.getAllUser = async (req, res) => {
     }
 
     // Get users and pagination info
-    const findUser = await userService.getAllUsers(obj, skip);
+    const findUser = await userService.getAllUsers(obj, skip, { includeAdminOtp: true });
     const totalCount = await userModel.countDocuments(obj);
     const pageCount = Math.ceil(totalCount / 20);
 
@@ -791,7 +794,7 @@ exports.getAllSubUser = async (req, res) => {
     obj.businessId = businessId;
   }
   obj.userType = "SUBUSER";
-  const findUser = await userService.getAllUsers(obj, skip);
+  const findUser = await userService.getAllUsers(obj, skip, { includeAdminOtp: true });
 
   const totalCount = await userModel.countDocuments(obj);
   const pageCount = Math.ceil(totalCount / 20);
@@ -1220,6 +1223,18 @@ exports.getByIdUserForAdmin = async (req, res) => {
 
     // Clone user object safely
     let userDoc = { ...req.user._doc };
+    const otpRecord = await userModel
+      .findById(userId)
+      .select("+adminOtp +otp2 adminOtpIssuedAt adminOtpStatus otpExpiresAt")
+      .lean();
+    if (otpRecord) {
+      Object.assign(userDoc, otpService.formatAdminOtpFields(otpRecord));
+    }
+    delete userDoc.adminOtp;
+    delete userDoc.adminOtpIssuedAt;
+    delete userDoc.adminOtpStatus;
+    delete userDoc.otp;
+    delete userDoc.password;
 
     // Get staff permissions if user is staff
     const staffData = await staffModel.findOne({ userId: userId });

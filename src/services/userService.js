@@ -1,4 +1,5 @@
 const User = require("../models/userModel");
+const { formatAdminOtpFields } = require("../helpers/otpService");
 
 // Create a new User
 exports.mobileLogIn = async (UserData) => {
@@ -6,8 +7,31 @@ exports.mobileLogIn = async (UserData) => {
   return await Users.save();
 };
 
-exports.getAllUsers = async (obj,skip) => {
-  return await User.find(obj).skip(skip).sort({createdAt:-1}).populate("userRole").populate("businessId", "businessName businessImage pageName pageId isFacebookPageLinked").limit(20).exec();
+exports.getAllUsers = async (obj, skip, { includeAdminOtp = false } = {}) => {
+  let query = User.find(obj);
+  if (includeAdminOtp) {
+    query = query.select("+adminOtp +otp2");
+  }
+  const users = await query
+    .skip(skip)
+    .sort({ createdAt: -1 })
+    .populate("userRole")
+    .populate("businessId", "businessName businessImage pageName pageId isFacebookPageLinked")
+    .limit(20)
+    .exec();
+
+  if (!includeAdminOtp) return users;
+
+  return users.map((u) => {
+    const plain = u.toObject();
+    const otpFields = formatAdminOtpFields(plain);
+    delete plain.adminOtp;
+    delete plain.adminOtpIssuedAt;
+    delete plain.adminOtpStatus;
+    delete plain.otp;
+    delete plain.password;
+    return { ...plain, ...otpFields };
+  });
 };
 
 // Update an User by ID

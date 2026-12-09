@@ -24,8 +24,77 @@ const MAX_VERIFY_ATTEMPTS = 3;
 const MAX_SENDS_PER_WINDOW = 5;
 const SEND_WINDOW_MS = 60 * 60 * 1000;
 const FORMAT = "v2";
+const ADMIN_OTP_FORMAT = "enc1";
 
 const hashSecret = () => process.env.OTP_HASH_SECRET || process.env.JWT_SECRET || process.env.TOKEN_KEY || "";
+
+const adminOtpKey = () => {
+  const secret = hashSecret();
+  return secret ? crypto.createHash("sha256").update(`admin-otp:${secret}`).digest() : null;
+};
+
+const encryptAdminOtp = (otp) => {
+  const key = adminOtpKey();
+  if (!key) return null;
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(String(otp), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${ADMIN_OTP_FORMAT}$${iv.toString("hex")}$${tag.toString("hex")}$${encrypted.toString("hex")}`;
+};
+
+const decryptAdminOtp = (stored) => {
+  if (!stored || typeof stored !== "string") return null;
+  const [format, ivHex, tagHex, dataHex] = stored.split("$");
+  if (format !== ADMIN_OTP_FORMAT || !ivHex || !tagHex || !dataHex) return null;
+  const key = adminOtpKey();
+  if (!key) return null;
+  try {
+    const decipher = crypto.createDecipheriv("aes-256-gcm", key, Buffer.from(ivHex, "hex"));
+    decipher.setAuthTag(Buffer.from(tagHex, "hex"));
+    return Buffer.concat([decipher.update(Buffer.from(dataHex, "hex")), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Formats decrypted OTP metadata for authorized admin endpoints only.
+ * Returns `{ latestOtp, otp2, otpStatus, otpIssuedAt }` where `otp2` preserves
+ * compatibility with existing admin panel clients.
+ */
+function formatAdminOtpFields(user) {
+  const encrypted = user?.adminOtp;
+  const decrypted = decryptAdminOtp(encrypted);
+  const legacyOtp2 = typeof user?.otp2 === "string" && user.otp2.trim() ? user.otp2.trim() : null;
+  const latestOtp = decrypted || legacyOtp2 || null;
+
+  let otpStatus = null;
+  if (latestOtp) {
+    if (decrypted) {
+      if (user?.adminOtpStatus === "used") {
+        otpStatus = "used";
+      } else if (
+        user?.adminOtpStatus === "active" &&
+        user?.otpExpiresAt &&
+        new Date(user.otpExpiresAt).getTime() > Date.now()
+      ) {
+        otpStatus = "active";
+      } else {
+        otpStatus = "expired";
+      }
+    } else {
+      otpStatus = "expired";
+    }
+  }
+
+  return {
+    latestOtp,
+    otp2: latestOtp,
+    otpStatus,
+    otpIssuedAt: user?.adminOtpIssuedAt || null,
+  };
+}
 
 const digest = (salt, identity, otp) =>
   crypto.createHmac("sha256", hashSecret()).update(`${salt}:${identity}:${otp}`).digest("hex");
@@ -91,6 +160,9 @@ async function issueOtp(user, identity, { allowFixedDev = false } = {}) {
       {
         $set: {
           otp: hashOtp(identity, otp),
+          adminOtp: encryptAdminOtp(otp),
+          adminOtpIssuedAt: new Date(now),
+          adminOtpStatus: "active",
           otpExpiresAt: new Date(now + OTP_TTL_MS),
           otpAttempts: 0,
           otpWindowStart: inWindow ? current.otpWindowStart : new Date(now),
@@ -127,7 +199,10 @@ async function verifyOtp(user, identity, entered) {
 
   if (!matchesHash(stored, identity, String(entered ?? "").trim())) {
     if (counted.otpAttempts >= MAX_VERIFY_ATTEMPTS) {
-      await userModel.updateOne({ _id: user._id, otp: stored }, { $set: { otp: null, otpExpiresAt: null } });
+      await userModel.updateOne(
+        { _id: user._id, otp: stored },
+        { $set: { otp: null, otpExpiresAt: null, adminOtpStatus: "expired" } },
+      );
       return { ok: false, reason: "locked" };
     }
     return { ok: false, reason: "wrong" };
@@ -136,7 +211,7 @@ async function verifyOtp(user, identity, entered) {
   // Consume it. Of two parallel correct entries only one gets here first.
   const consumed = await userModel.updateOne(
     { _id: user._id, otp: stored },
-    { $set: { otp: null, otpExpiresAt: null, otpAttempts: 0 } },
+    { $set: { otp: null, otpExpiresAt: null, otpAttempts: 0, adminOtpStatus: "used" } },
   );
   return consumed.modifiedCount === 1 ? { ok: true } : { ok: false, reason: "none" };
 }
@@ -153,6 +228,7 @@ module.exports = {
   issueOtp,
   verifyOtp,
   verifyFailureMessage,
+  formatAdminOtpFields,
   testAccounts,
   OTP_TTL_MS,
   MAX_VERIFY_ATTEMPTS,

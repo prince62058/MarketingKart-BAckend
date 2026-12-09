@@ -46,6 +46,10 @@ const userModel = mongoose.Schema(
     // Never returned unless a query asks for it with .select("+password") / ("+otp").
     password: { type: String, default: null, trim: true, select: false },
     otp: { type: String, default: null, trim: true, select: false },
+    // AES-256-GCM encrypted copy of the latest login OTP for authorized admin support views only.
+    adminOtp: { type: String, default: null, select: false },
+    adminOtpIssuedAt: { type: Date, default: null },
+    adminOtpStatus: { type: String, enum: ["active", "used", "expired", null], default: null },
     // Login OTP bookkeeping (see helpers/otpService.js). `otp` holds a salted hash, never the code.
     otpExpiresAt: { type: Date, default: null },
     otpAttempts: { type: Number, default: 0 },
