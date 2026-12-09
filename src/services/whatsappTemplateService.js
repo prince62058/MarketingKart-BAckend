@@ -196,7 +196,9 @@ const syncFromMeta = async (credentials, additionalData = {}) => {
 
     const existingTemplate = await whatsappTemplateModel
       .findOne({ $or: orClauses })
-      .select("_id createdBy wabaId");
+      .select("_id createdBy wabaId deskReview");
+
+    if (existingTemplate?.deskReview === "PENDING") continue;
 
     // Refuse to overwrite another user's template.
     if (
@@ -266,6 +268,7 @@ const syncFromMeta = async (credentials, additionalData = {}) => {
         createdBy: ownerId,
         wabaId,
         disable: false,
+        deskReview: { $ne: "PENDING" },
         $and: [
           {
             $or: [

@@ -244,6 +244,8 @@ async function sendTemplateStatusNotification({ userId, templateId, templateName
   const outcome = String(status || "").toUpperCase();
   const copy = {
     PENDING: [`Template submitted: ${name}`, "WhatsApp is reviewing this template. You will get another alert when it is approved."],
+    DESK: [`Template with super admin: ${name}`, "MarketingKart will check this template before it goes to WhatsApp."],
+    DESK_REJECTED: [`Template declined: ${name}`, reason ? `Super admin declined this template. ${clip(reason)}` : "Super admin declined this template."],
     APPROVED: [`Template approved: ${name}`, "WhatsApp approved this template. You can use it in campaigns now."],
     REJECTED: [`Template rejected: ${name}`, reason ? `WhatsApp rejected this template. ${clip(reason)}` : "WhatsApp rejected this template. Open Templates to see why."],
     PAUSED: [`Template paused: ${name}`, "WhatsApp paused this template. New sends will wait until it is active again."],

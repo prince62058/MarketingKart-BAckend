@@ -35,6 +35,10 @@ router.post("/whatsapp/developer/payment-events",async (req,res) => {
   } catch(error) { return res.status(error.status || 500).json({success:false,message:"Payment event could not be accepted"}); }
 });
 
+const templates = require("../controllers/whatsappTemplateController");
+router.get("/whatsapp/developer/template-reviews", authUser, staff, templates.listReviews);
+router.post("/whatsapp/developer/template-reviews/:templateId/release", authUser, staff, templates.releaseTemplate);
+router.post("/whatsapp/developer/template-reviews/:templateId/hold", authUser, staff, templates.holdTemplate);
 router.get("/whatsapp/developer/customers",authUser,staff,ctrl.customers);
 router.post("/whatsapp/developer/customer-lookup",authUser,staff,ctrl.customers);
 

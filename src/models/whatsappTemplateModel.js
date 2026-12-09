@@ -31,6 +31,11 @@ const whatsappTemplateSchema = new mongoose.Schema(
       enum: ["PENDING", "APPROVED", "REJECTED", "IN_APPEAL", "PAUSED", "DISABLED"],
       default: "PENDING",
     },
+    // Super admin reviews a new template before it is sent to Meta. Older rows have no value.
+    deskReview: {
+      type: String,
+      enum: ["PENDING", "APPROVED", "REJECTED"],
+    },
     rejectedReason: {
       type: String,
       default: "",

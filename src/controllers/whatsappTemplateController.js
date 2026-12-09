@@ -7,6 +7,10 @@ const templateTypes = require("../services/whatsappTemplateTypes");
 const whatsappBilling = require("../services/whatsappBillingService");
 const { sendTemplateStatusNotification } = require("../helpers/appNotificationHelper");
 const { screenId: flowScreenId } = require("../services/whatsappFlowBuilder");
+
+// Super admin desk review: when TEMPLATE_DESK_REVIEW=on, a customer's new template waits in the
+// super admin panel (Template reviews) and goes to Meta only after it is released. Off by default.
+const deskReviewOn = () => ["on", "true", "1"].includes(String(process.env.TEMPLATE_DESK_REVIEW || "").trim().toLowerCase());
 /**
  * Helper: Generate sample/example values for Meta template variables.
  * Meta REQUIRES example values for all {{1}}, {{2}} etc. variables during template creation.
@@ -325,6 +329,44 @@ exports.createTemplate = async (req, res) => {
     if (flowDoc && String(flowDoc.wabaId) !== String(account.wabaId)) {
       return res.status(409).json({ success: false, message: "This flow belongs to a different WhatsApp account." });
     }
+    if (req.user.userType !== "ADMIN" && deskReviewOn()) {
+      await whatsappTemplateModel.deleteOne({
+        name: cleanName,
+        createdBy: req.user._id,
+        status: "REJECTED",
+        metaTemplateId: null,
+      });
+      const template = await whatsappTemplateService.createTemplate({
+        name: cleanName,
+        category,
+        language: language || "en_US",
+        bodyText,
+        headerType: headerType || "NONE",
+        headerText: usableHeaderText || "",
+        headerMediaUrl: headerMediaUrl || "",
+        footerText: usableFooter || "",
+        buttons: savedButtons,
+        ...typedFields,
+        marketingType: marketingType || "CUSTOM",
+        components,
+        metaTemplateId: null,
+        status: "PENDING",
+        deskReview: "PENDING",
+        businessId: businessId || null,
+        createdBy: req.user._id,
+      });
+      await sendTemplateStatusNotification({
+        userId: req.user._id,
+        templateId: template._id,
+        templateName: template.name,
+        status: "DESK",
+      }).catch((err) => console.error("[Template] notification failed:", err.message));
+      return res.status(201).json({
+        success: true,
+        message: "Sent to your super admin. It goes to WhatsApp after they approve it.",
+        data: template,
+      });
+    }
     if (!account || account.status !== "CONNECTED") {
       const initialStatus = req.body.status || (req.user.userType === "ADMIN" ? "APPROVED" : "PENDING");
       const template = await whatsappTemplateService.createTemplate({
@@ -449,6 +491,115 @@ exports.createTemplate = async (req, res) => {
   }
 };
 
+function metaFailure(error) {
+  const details = error?.metaErrorDetails || {};
+  const raw = details.error_user_msg || error?.message || "WhatsApp could not accept this template.";
+  const otpLocked =
+    details.error_subcode === 2388185 || /does not have permission to create message template/i.test(raw);
+  return otpLocked
+    ? "WhatsApp has not opened this template type on the customer's number yet."
+    : raw;
+}
+
+exports.listReviews = async (req, res) => {
+  try {
+    if (req.user.userType !== "ADMIN") {
+      return res.status(403).json({ success: false, message: "Only a super admin can review templates." });
+    }
+    const data = await whatsappTemplateModel
+      .find({ deskReview: "PENDING", disable: false })
+      .sort({ createdAt: -1 })
+      .limit(100)
+      .populate("createdBy", "name mobile email")
+      .lean();
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.releaseTemplate = async (req, res) => {
+  try {
+    if (req.user.userType !== "ADMIN") {
+      return res.status(403).json({ success: false, message: "Only a super admin can send a template to Meta." });
+    }
+    if (!templateIdOf(req.params.templateId)) return res.status(404).json({ success: false, message: "Template not found" });
+    const template = await whatsappTemplateModel.findOne({ _id: req.params.templateId, deskReview: "PENDING", disable: false });
+    if (!template) return res.status(404).json({ success: false, message: "This template is not waiting for approval." });
+    const account = await whatsappAccountModel.findOne({ userId: template.createdBy, status: "CONNECTED" });
+    if (!account?.accessToken || !account.wabaId) {
+      return res.status(409).json({ success: false, message: "Connect this customer's WhatsApp number before sending the template to Meta." });
+    }
+    const components = JSON.parse(JSON.stringify(template.components || []));
+    const headerComponent = components.find((component) => component.type === "HEADER");
+    if (headerComponent && ["IMAGE", "VIDEO", "DOCUMENT"].includes(headerComponent.format)) {
+      const handle = await whatsappCloudApiService.uploadTemplateHeaderSample({
+        accessToken: account.accessToken,
+        sourceUrl: template.headerMediaUrl,
+      });
+      headerComponent.example = { header_handle: [handle] };
+    }
+    const mediaHeader = components.some(
+      (component) => component.type === "HEADER" && ["IMAGE", "VIDEO", "DOCUMENT"].includes(component.format)
+    );
+    let metaResult;
+    try {
+      metaResult = await whatsappCloudApiService.uploadTemplateToMeta({
+        name: template.name,
+        category: template.category,
+        language: template.language || "en_US",
+        components,
+        allow_category_change: !mediaHeader,
+      }, { accessToken: account.accessToken, wabaId: account.wabaId });
+    } catch (metaErr) {
+      return res.status(400).json({ success: false, message: metaFailure(metaErr) });
+    }
+    template.components = components;
+    template.metaTemplateId = metaResult?.id || null;
+    template.status = metaResult?.status || "PENDING";
+    template.deskReview = "APPROVED";
+    template.wabaId = account.wabaId || null;
+    template.phoneNumberId = account.phoneNumberId || null;
+    await template.save();
+    await sendTemplateStatusNotification({
+      userId: template.createdBy,
+      templateId: template._id,
+      templateName: template.name,
+      status: template.status,
+    }).catch((err) => console.error("[Template] notification failed:", err.message));
+    return res.status(200).json({ success: true, message: "Approved and sent to Meta.", data: template });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+exports.holdTemplate = async (req, res) => {
+  try {
+    if (req.user.userType !== "ADMIN") {
+      return res.status(403).json({ success: false, message: "Only a super admin can decline a template." });
+    }
+    const reason = String(req.body?.reason || "").trim().slice(0, 300);
+    if (!reason) return res.status(400).json({ success: false, message: "Write why this template is not going to Meta." });
+    if (!templateIdOf(req.params.templateId)) return res.status(404).json({ success: false, message: "Template not found" });
+    const template = await whatsappTemplateModel.findOne({ _id: req.params.templateId, deskReview: "PENDING", disable: false });
+    if (!template) return res.status(404).json({ success: false, message: "This template is not waiting for approval." });
+    template.deskReview = "REJECTED";
+    template.status = "REJECTED";
+    template.rejectedReason = reason;
+    await template.save();
+    await sendTemplateStatusNotification({
+      userId: template.createdBy,
+      templateId: template._id,
+      templateName: template.name,
+      status: "DESK_REJECTED",
+      reason,
+    }).catch((err) => console.error("[Template] notification failed:", err.message));
+    return res.status(200).json({ success: true, message: "Template declined. It was not sent to Meta.", data: template });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 exports.getAllTemplates = async (req, res) => {
   try {
     const { page = 1, search = "", status = "", businessId, limit } = req.query;
@@ -482,8 +633,15 @@ exports.getAllTemplates = async (req, res) => {
   }
 };
 
+function templateIdOf(value) {
+  return /^[a-f0-9]{24}$/i.test(String(value || ""));
+}
+
 exports.getTemplateById = async (req, res) => {
   try {
+    if (!templateIdOf(req.params.templateId)) {
+      return res.status(404).json({ success: false, message: "Template not found" });
+    }
     const template = await whatsappTemplateService.getTemplateById(req.params.templateId, {
       createdBy: req.user._id,
       isAdmin: req.user.userType === "ADMIN",
