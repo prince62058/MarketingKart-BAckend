@@ -506,6 +506,10 @@ exports.listReviews = async (req, res) => {
     if (req.user.userType !== "ADMIN") {
       return res.status(403).json({ success: false, message: "Only a super admin can review templates." });
     }
+    // Off: templates go straight to Meta, and a 404 tells the super admin panel to hide its review step.
+    if (!deskReviewOn()) {
+      return res.status(404).json({ success: false, message: "Template desk review is off." });
+    }
     const data = await whatsappTemplateModel
       .find({ deskReview: "PENDING", disable: false })
       .sort({ createdAt: -1 })

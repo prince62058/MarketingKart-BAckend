@@ -31,7 +31,11 @@ fake("src/helpers/appNotificationHelper", { sendTemplateStatusNotification: asyn
 fake("src/models/whatsappAccountModel", {
   findOne: async () => ({ userId: USER, wabaId: "waba-1", phoneNumberId: "pn-1", accessToken: "token-1", status: "CONNECTED" }),
 });
-fake("src/models/whatsappTemplateModel", { deleteOne: async () => ({ deletedCount: 0 }), countDocuments: async () => 0 });
+fake("src/models/whatsappTemplateModel", {
+  deleteOne: async () => ({ deletedCount: 0 }),
+  countDocuments: async () => 0,
+  find: () => ({ sort: () => ({ limit: () => ({ populate: () => ({ lean: async () => [{ _id: "tpl-9", deskReview: "PENDING" }] }) }) }) }),
+});
 fake("src/models/whatsappSubscriptionModel", {
   findOne: () => ({
     populate: async () => ({ planId: { templateLimit: 50 }, startDate: new Date(Date.now() - 864e5), endDate: new Date(Date.now() + 864e5) }),
@@ -40,7 +44,7 @@ fake("src/models/whatsappSubscriptionModel", {
 fake("src/models/whatsappFlowModel", { findOne: async () => null });
 fake("src/queues/whatsappQueue", { add: async () => {}, addBulk: async () => {}, on: () => {} });
 
-const { createTemplate } = require("../src/controllers/whatsappTemplateController");
+const { createTemplate, listReviews } = require("../src/controllers/whatsappTemplateController");
 
 async function customerCreates() {
   Object.assign(state, { saved: [], uploads: [], notes: [] });
@@ -70,6 +74,26 @@ test("with TEMPLATE_DESK_REVIEW=on the template waits for the super admin and is
     assert.equal(state.saved[0].deskReview, "PENDING");
     assert.equal(state.saved[0].metaTemplateId, null);
     assert.equal(state.notes[0].status, "DESK");
+  } finally {
+    delete process.env.TEMPLATE_DESK_REVIEW;
+  }
+});
+
+test("the review list answers 404 while desk review is off, so the super admin panel hides its review step", async () => {
+  const call = async () => {
+    const res = { statusCode: 0, body: null };
+    res.status = (code) => { res.statusCode = code; return res; };
+    res.json = (payload) => { res.body = payload; return res; };
+    await listReviews({ user: { _id: USER, userType: "ADMIN" } }, res);
+    return res;
+  };
+  delete process.env.TEMPLATE_DESK_REVIEW;
+  assert.equal((await call()).statusCode, 404);
+  process.env.TEMPLATE_DESK_REVIEW = "on";
+  try {
+    const on = await call();
+    assert.equal(on.statusCode, 200);
+    assert.equal(on.body.data.length, 1);
   } finally {
     delete process.env.TEMPLATE_DESK_REVIEW;
   }
