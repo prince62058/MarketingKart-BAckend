@@ -19,6 +19,13 @@ const internalCampiagnModel = new mongoose.Schema(
     nextDeliveryAttemptAt: Date,
     // Build attempts at Meta; after MAX the job stops retrying so an admin can retry or refund it.
     deliveryAttempts: { type: Number, default: 0 },
+    // A paid request is built on Meta straight away, every object paused, so it shows in Ads
+    // Manager while it waits for the admin. Approval then only verifies it and switches it on.
+    metaPrebuildState: { type: String, enum: ["QUEUED", "RUNNING", "DONE", "FAILED"] },
+    metaPrebuildLease: Date,
+    nextMetaPrebuildAt: Date,
+    metaPrebuildAttempts: { type: Number, default: 0 },
+    metaPrebuiltAt: Date,
     creativeId: String,
     businessId: {
       type: ObjectId,
@@ -244,6 +251,7 @@ const internalCampiagnModel = new mongoose.Schema(
 
 internalCampiagnModel.index({ submissionKey: 1 }, { unique: true, sparse: true });
 internalCampiagnModel.index({ deliveryJobState: 1, nextDeliveryAttemptAt: 1 });
+internalCampiagnModel.index({ approvalStatus: 1, metaPrebuildState: 1, nextMetaPrebuildAt: 1 });
 internalCampiagnModel.index({ createdAt: -1 });
 internalCampiagnModel.index({ status: 1 });
 internalCampiagnModel.index({ addTypeId: 1 });

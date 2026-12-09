@@ -170,3 +170,93 @@ test('Meta city/state/PIN selection is saved and sent to ad set unchanged',async
   try{await controller.buildApprovedCampaign(c._id,c.submissionPayload)}finally{allowMetaBuild=false}
   assert.deepEqual(JSON.parse(JSON.stringify(buildRequests.find(x=>x.url.endsWith('/adsets')).payload.targeting.geo_locations)),location);
 });
+
+// ── Paid requests are built on Meta (paused) before approval ──
+test('a paid request is built on Meta, all paused, while it waits: still pending, no second charge',async()=>{
+  const r=await submit('wallet_prebuild');assert.equal(r.code,201);
+  let c=await Campaign.findById(r.body.data.campaignId).select('+submissionPayload');
+  const before=(await User.findById(owner._id)).wallet;const ledger=await Transaction.countDocuments({type:'DEBIT'});
+  buildRequests.length=0;allowMetaBuild=true;
+  try{assert.equal(await service.prebuildCampaign(c,{build:controller.buildApprovedCampaign}),'DONE')}finally{allowMetaBuild=false}
+  assert.deepEqual(buildRequests.map(x=>x.payload.status),['PAUSED','PAUSED','PAUSED']);
+  c=await Campaign.findById(c._id);
+  assert.equal(c.approvalStatus,'PENDING');assert.equal(c.status,'PENDING_APPROVAL');assert.ok(c.mainAdId);assert.ok(c.facebookAdSetId);
+  assert.equal((await User.findById(owner._id)).wallet,before);assert.equal(await Transaction.countDocuments({type:'DEBIT'}),ledger);
+  // Nothing more to build the second time round.
+  assert.equal(await service.prebuildCampaign(c,{build:async()=>assert.fail('already built')}),'DONE');
+});
+test('approving a prebuilt request reuses its Meta objects and switches them on, campaign last',async()=>{
+  const c0=await Campaign.findOne({submissionKey:'wallet_prebuild'});
+  await service.approveCampaign(c0._id,owner._id);
+  const c=await Campaign.findById(c0._id).select('+submissionPayload');const calls=[];
+  const deps={build:async()=>assert.fail('must not build again'),
+    api:{get:async()=>({data:{status:'PAUSED',targeting:{geo_locations:{countries:['IN']}}}}),post:async(url,payload)=>calls.push({id:url.split('/').pop(),payload})},
+    models:{Business,External:{findById:async()=>({meta_CampaignId:'test-campaigns'})},Campaign:{updateOne:async()=>{},findById:async()=>c}}};
+  await service.deliverCampaign(c,deps);
+  assert.deepEqual(calls.filter(x=>x.payload.status==='ACTIVE').map(x=>x.id),[String(c.mainAdId),String(c.facebookAdSetId),'test-campaigns']);
+});
+test('rejecting a prebuilt request refunds it and deletes its Meta campaign',async()=>{
+  const r=await submit('wallet_prebuild_reject');let c=await Campaign.findById(r.body.data.campaignId).select('+submissionPayload');
+  allowMetaBuild=true;try{await service.prebuildCampaign(c,{build:controller.buildApprovedCampaign})}finally{allowMetaBuild=false}
+  const before=(await User.findById(owner._id)).wallet;
+  const axios=require('axios');const realPost=axios.post;const deletes=[];
+  axios.post=async(url,payload)=>{deletes.push({url,payload});return {data:{success:true}}};
+  try{await service.rejectCampaign(c._id,owner._id,'Wrong creative')}finally{axios.post=realPost}
+  c=await Campaign.findById(c._id);
+  assert.equal(c.status,'ADMIN_REJECTED');assert.equal((await User.findById(owner._id)).wallet,before+c.chargedAmount);
+  assert.equal(deletes.length,1);assert.equal(deletes[0].payload.status,'DELETED');assert.match(deletes[0].url,/test-campaigns$/);
+});
+test('a half-built request deletes its paused leftover before building again',async()=>{
+  const calls=[];const c={_id:new mongoose.Types.ObjectId(),externalCampiagnId:'ext-old'};
+  const deps={api:{post:async(url,payload)=>calls.push(['post',url.split('/').pop(),payload.status])},
+    models:{External:{findById:async()=>({meta_CampaignId:'old-campaign'})},Campaign:{updateOne:async(_,u)=>{if(u.$unset)calls.push(['unset',Object.keys(u.$unset).sort().join(',')])}}},
+    build:async()=>calls.push(['build'])};
+  const {prebuildCampaign}=service;
+  await prebuildCampaign({...c,approvalStatus:'PENDING',paymentStatus:'APPROVED',businessId:business._id,submissionPageId:'test-page',
+    submissionPayload:{startDate:1000,endDate:87400}},{...deps,models:{...deps.models,Business,Campaign:{...deps.models.Campaign,findById:async()=>({mainAdId:'a',facebookAdSetId:'s'})}}});
+  assert.deepEqual(calls,[['post','old-campaign','DELETED'],['unset','creativeId,externalCampiagnId,facebookAdSetId,instaAdSetId'],['build']]);
+});
+test('prebuild stops before any Meta call when the linked Page changed or the request is not pending',async()=>{
+  const calls=[];const deps={api:{post:async()=>calls.push('post')},build:async()=>calls.push('build'),models:{Campaign:{updateOne:async()=>calls.push('update')}}};
+  await assert.rejects(service.prebuildCampaign({approvalStatus:'PENDING',paymentStatus:'APPROVED',businessId:business._id,submissionPageId:'other-page',submissionPayload:{startDate:1000,endDate:87400}},deps),/Page changed/);
+  assert.equal(await service.prebuildCampaign({approvalStatus:'REJECTED',paymentStatus:'APPROVED'},deps),'SKIPPED');
+  assert.equal(await service.prebuildCampaign({approvalStatus:'PENDING',paymentStatus:'APPROVED',refundedAt:new Date()},deps),'SKIPPED');
+  assert.deepEqual(calls,[]);
+});
+test('worker: builds the oldest paid request paused, then delivers it once approved, never twice at once',async()=>{
+  const External=require('../src/models/ExternalCampaignsModel');
+  // Earlier tests leave approved requests queued; this test drives its own.
+  await Campaign.updateMany({deliveryJobState:'QUEUED'},{$set:{deliveryJobState:'DONE'}});
+  await Campaign.updateMany({approvalStatus:'PENDING'},{$set:{metaPrebuildState:'FAILED'}});
+  const r=await submit('wallet_worker');const id=r.body.data.campaignId;
+  const calls=[];
+  const deps={build:controller.buildApprovedCampaign,models:{Campaign,Business,External},
+    api:{get:async()=>({data:{status:'PAUSED',targeting:{geo_locations:{countries:['IN']}}}}),post:async(url,payload)=>{calls.push({id:url.split('/').pop(),payload});return {data:{success:true}}}}};
+  allowMetaBuild=true;
+  try{await service.workerTick(deps)}finally{allowMetaBuild=false}
+  let c=await Campaign.findById(id);
+  assert.equal(c.metaPrebuildState,'DONE');assert.ok(c.metaPrebuiltAt);assert.ok(c.mainAdId);
+  assert.equal(c.approvalStatus,'PENDING');assert.equal(c.status,'PENDING_APPROVAL');assert.equal(calls.length,0);
+  // A second pass has nothing to build.
+  await service.workerTick({...deps,build:async()=>assert.fail('built twice')});
+  // Approve: the next pass verifies and switches the same objects on.
+  await service.approveCampaign(id,owner._id);
+  await service.workerTick({...deps,build:async()=>assert.fail('must reuse prebuilt objects')});
+  c=await Campaign.findById(id);
+  assert.equal(c.deliveryJobState,'DONE');
+  assert.deepEqual(calls.filter(x=>x.payload.status==='ACTIVE').map(x=>x.id),[String(c.mainAdId),String(c.facebookAdSetId),'test-campaigns']);
+  // An approved request whose paused build is still running is left alone by delivery.
+  const r2=await submit('wallet_worker_running');const id2=r2.body.data.campaignId;
+  await service.approveCampaign(id2,owner._id);
+  await Campaign.updateOne({_id:id2},{$set:{metaPrebuildState:'RUNNING',metaPrebuildLease:new Date(Date.now()+60000)}});
+  await service.workerTick({...deps,build:async()=>assert.fail('built while a build is running')});
+  assert.equal((await Campaign.findById(id2)).deliveryJobState,'QUEUED');
+});
+test('worker: a prebuild Meta refuses stays pending with the reason shown to the admin',async()=>{
+  await Campaign.updateMany({approvalStatus:'PENDING'},{$set:{metaPrebuildState:'FAILED'}});
+  const r=await submit('wallet_worker_fail');const id=r.body.data.campaignId;
+  await service.workerTick({build:async()=>{throw new Error('(#100) Invalid image')},models:{Campaign,Business}});
+  const c=await Campaign.findById(id);
+  assert.equal(c.metaPrebuildState,'FAILED');assert.equal(c.metaCreateError,'(#100) Invalid image');
+  assert.equal(c.approvalStatus,'PENDING');assert.equal(c.status,'PENDING_APPROVAL');assert.equal(c.refundedAt,undefined);
+});

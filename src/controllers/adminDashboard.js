@@ -422,7 +422,7 @@ exports.adListForAdmin = async (req, res) => {
         // metaCreateError carries Meta's own words for why an ad never got
         // built. It was written on every failure and then selected nowhere, so
         // DELIVERY_ERROR reached the admin as a bare red badge.
-        "approvalStatus deliveryJobState paymentStatus chargedAmount rejectionReason refundedAt status addTypeId businessId title pageName fromName caption destinationUrl targetArea image thambnail createdAt instaBudget facebookBudget totalBudget dailyBudget mainAdId spendAmount totalLeads totalFirstReplies totalReach totalImpression totalClicks metaCreateError metaStatusReason",
+        "approvalStatus deliveryJobState paymentStatus chargedAmount rejectionReason refundedAt status addTypeId businessId title pageName fromName caption destinationUrl targetArea image thambnail createdAt instaBudget facebookBudget totalBudget dailyBudget mainAdId spendAmount totalLeads totalFirstReplies totalReach totalImpression totalClicks metaCreateError metaStatusReason metaPrebuildState metaPrebuiltAt",
       )
       .populate("addTypeId", "title")
       .populate({

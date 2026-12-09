@@ -11,6 +11,13 @@ const { syncCampaignStatuses } = require('../helpers/metaStatusHelper');
 const fundingIssue = message => /insufficient.*(fund|balance)|payment|billing|spending limit|account.*balance/i.test(message || '');
 const SPEND_CAP_MIN_RUPEES = 10000;
 const MAX_DELIVERY_ATTEMPTS = 6;
+const MAX_PREBUILD_ATTEMPTS = 4;
+const LEASE_MS = 15 * 60000;
+const metaAuth = () => ({ headers: { Authorization: `Bearer ${process.env.systemUserAccessToken}` }, timeout: 20000 });
+const metaMessage = error => {
+  const detail = error?.response?.data?.error;
+  return detail?.error_user_msg || detail?.message || error?.message || 'Meta request failed';
+};
 const retryableIssue = error => fundingIssue(error.message) || error.response?.data?.error?.is_transient || /timeout|ECONNRESET|ETIMEDOUT|temporar/i.test(error.message || '');
 const shiftedSchedule = (payload, now = Date.now()) => {
   const start = Number(payload.startDate), end = Number(payload.endDate);
@@ -18,6 +25,49 @@ const shiftedSchedule = (payload, now = Date.now()) => {
   const nextStart = Math.max(start, Math.ceil(now / 1000) + 120);
   return { ...payload, startDate: nextStart, endDate: nextStart + end - start };
 };
+
+// Removes a request's Meta campaign (and everything under it). Only used while nothing of it
+// can be spending: a half-built request about to be rebuilt, or a request that is rejected or
+// refunded. Returns true when Meta confirmed the delete.
+async function deleteMetaCampaign(campaign, deps = {}) {
+  const ExternalModel = deps.models?.External || External;
+  const api = deps.api || axios;
+  if (!campaign?.externalCampiagnId) return false;
+  const external = await ExternalModel.findById(campaign.externalCampiagnId);
+  if (!external?.meta_CampaignId) return false;
+  await api.post(`https://graph.facebook.com/v22.0/${external.meta_CampaignId}`, { status: 'DELETED' }, metaAuth());
+  return true;
+}
+
+// Builds every Meta object for a request, paused. A request whose earlier build stopped half way
+// (campaign made, ad missing) has its paused leftover deleted first, so a retry never leaves an
+// empty copy behind in Ads Manager.
+async function buildOnMeta(campaign, payload, deps = {}) {
+  if (campaign.externalCampiagnId) {
+    try {
+      if (await deleteMetaCampaign(campaign, deps)) {
+        const CampaignModel = deps.models?.Campaign || Campaign;
+        await CampaignModel.updateOne({ _id: campaign._id }, { $unset: { externalCampiagnId: 1, facebookAdSetId: 1, instaAdSetId: 1, creativeId: 1 } });
+      }
+    } catch (error) {
+      console.warn('[adApproval] leftover Meta campaign not deleted:', metaMessage(error));
+    }
+  }
+  const build = deps.build || require('../controllers/adsDetailsController').buildApprovedCampaign;
+  await build(campaign._id, payload);
+}
+
+// Rejected or refunded: nothing of the request may stay on Meta. The money is already back with
+// the customer, so a Meta hiccup here is logged and kept on the record rather than undoing that.
+async function removeFromMeta(campaign) {
+  try {
+    await deleteMetaCampaign(campaign);
+  } catch (error) {
+    const message = metaMessage(error);
+    console.warn('[adApproval] rejected ad still on Meta (paused):', message);
+    await Campaign.updateOne({ _id: campaign._id }, { $set: { metaStatusReason: `Still on Meta, paused: ${message}` } }).catch(() => {});
+  }
+}
 
 async function approveCampaign(id, adminId) {
   const campaign = await Campaign.findById(id).select('+submissionPayload');
@@ -54,8 +104,9 @@ async function rejectCampaign(id, adminId, reason) {
         transactionId: `admin_rejection_${campaign._id}`, description: 'Full wallet refund — ad rejected by admin' }], { session });
       result = campaign;
     });
-    return result;
   } finally { await session.endSession(); }
+  await removeFromMeta(result);
+  return result;
 }
 
 // An approved, paid ad that Meta would not build (wrong Page, rejected media, a setting Meta
@@ -81,8 +132,9 @@ async function refundFailedDelivery(id, adminId, reason) {
         transactionId: `delivery_refund_${campaign._id}`, description: 'Full wallet refund — ad could not be created on Meta' }], { session });
       result = campaign;
     });
-    return result;
   } finally { await session.endSession(); }
+  await removeFromMeta(result);
+  return result;
 }
 
 async function retryCampaign(id) {
@@ -110,8 +162,7 @@ async function deliverCampaign(campaign, deps = {}) {
         endDate: new Date(refreshedPayload.endDate * 1000).toUTCString(),
       } });
     }
-    const build = deps.build || require('../controllers/adsDetailsController').buildApprovedCampaign;
-    await build(campaign._id, campaign.submissionPayload);
+    await buildOnMeta(campaign, campaign.submissionPayload, deps);
     campaign = await models.Campaign.findById(campaign._id);
   }
   const external = await models.External.findById(campaign.externalCampiagnId);
@@ -169,45 +220,109 @@ async function deliverCampaign(campaign, deps = {}) {
   if (!deps.models) await syncCampaignStatuses([await Campaign.findById(campaign._id)]);
 }
 
+// A paid request is built on Meta, all paused, before the admin looks at it: it shows in Ads
+// Manager right away, Meta's own problems with it (media, Page, form) surface before approval,
+// and approving only verifies the saved targeting and switches it on.
+async function prebuildCampaign(campaign, deps = {}) {
+  const models = { Campaign, Business, External, ...(deps.models || {}) };
+  if (campaign.approvalStatus !== 'PENDING' || campaign.paymentStatus !== 'APPROVED' || campaign.refundedAt) return 'SKIPPED';
+  if (campaign.mainAdId && campaign.facebookAdSetId) return 'DONE';
+  const business = await models.Business.findById(campaign.businessId).lean();
+  if (!business || business.pageId !== campaign.submissionPageId) throw new Error('Linked Facebook Page changed after payment. Reject and refund this request; the customer can book again for the new Page.');
+  const payload = shiftedSchedule(campaign.submissionPayload || {});
+  await models.Campaign.updateOne({ _id: campaign._id }, { $set: {
+    submissionPayload: payload, startDate: new Date(payload.startDate * 1000).toUTCString(),
+    endDate: new Date(payload.endDate * 1000).toUTCString(),
+  } });
+  campaign.submissionPayload = payload;
+  await buildOnMeta(campaign, payload, deps);
+  const built = await models.Campaign.findById(campaign._id);
+  if (!built?.mainAdId || !built?.facebookAdSetId) throw new Error('Meta delivery objects are incomplete');
+  return 'DONE';
+}
+
+async function runPrebuild(campaign, deps = {}) {
+  const heartbeat = setInterval(() => Campaign.updateOne({ _id: campaign._id, metaPrebuildState: 'RUNNING' },
+    { $set: { metaPrebuildLease: new Date(Date.now() + LEASE_MS) } }).catch(() => {}), 30000);
+  try {
+    await prebuildCampaign(campaign, deps);
+    const after = await Campaign.findOneAndUpdate({ _id: campaign._id, metaPrebuildState: 'RUNNING' },
+      { $set: { metaPrebuildState: 'DONE', metaPrebuiltAt: new Date(), metaCreateError: null },
+        $unset: { metaPrebuildLease: 1, nextMetaPrebuildAt: 1 } }, { new: true });
+    // Rejected while it was being built: nothing of it may stay on Meta.
+    const latest = after || await Campaign.findById(campaign._id);
+    if (latest && (latest.approvalStatus === 'REJECTED' || latest.refundedAt)) await removeFromMeta(latest);
+  } catch (error) {
+    const message = metaMessage(error);
+    const attempts = (campaign.metaPrebuildAttempts || 0) + 1;
+    const retry = retryableIssue({ ...error, message }) && attempts < MAX_PREBUILD_ATTEMPTS;
+    // Still waiting for the admin: the error is shown to them, and approving tries the build again.
+    await Campaign.updateOne({ _id: campaign._id, metaPrebuildState: 'RUNNING' }, {
+      $set: { metaPrebuildState: retry ? 'QUEUED' : 'FAILED', metaPrebuildAttempts: attempts, metaCreateError: message,
+        nextMetaPrebuildAt: new Date(Date.now() + 5 * 60000) },
+      $unset: { metaPrebuildLease: 1 },
+    });
+    console.warn('[adApproval] Meta prebuild failed:', message);
+    const now = await Campaign.findById(campaign._id).catch(() => null);
+    if (now && (now.approvalStatus === 'REJECTED' || now.refundedAt)) await removeFromMeta(now);
+  } finally { clearInterval(heartbeat); }
+}
+
+let tickRunning = false;
+// One pass of the worker: deliver one approved request, or else build one paid request on Meta.
+// deps is for tests only.
+async function workerTick(deps = {}) {
+  if (tickRunning) return;
+  tickRunning = true;
+  try {
+    const now = new Date();
+    // The lease recovers jobs after a process restart; the heartbeat protects long media uploads.
+    await Campaign.updateMany({ deliveryJobState: 'RUNNING', deliveryJobLease: { $lt: now } }, {
+      $set: { deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: now },
+    });
+    await Campaign.updateMany({ metaPrebuildState: 'RUNNING', metaPrebuildLease: { $lt: now } }, {
+      $set: { metaPrebuildState: 'QUEUED', nextMetaPrebuildAt: now },
+    });
+    // Never deliver a request whose paused build is still running: it would be built twice.
+    const campaign = await Campaign.findOneAndUpdate({ approvalStatus: 'APPROVED', paymentStatus: 'APPROVED',
+      refundedAt: null, deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: { $lte: now }, metaPrebuildState: { $ne: 'RUNNING' } },
+      { $set: { deliveryJobState: 'RUNNING', deliveryJobLease: new Date(Date.now() + LEASE_MS) } },
+      { new: true }).select('+submissionPayload');
+    if (!campaign) {
+      // Nothing to deliver: build the oldest paid request that is not on Meta yet.
+      const pending = await Campaign.findOneAndUpdate({
+        approvalStatus: 'PENDING', paymentStatus: 'APPROVED', refundedAt: null, mainAdId: { $in: [null, ''] },
+        $or: [{ metaPrebuildState: null }, { metaPrebuildState: 'QUEUED', nextMetaPrebuildAt: { $lte: now } }],
+      }, { $set: { metaPrebuildState: 'RUNNING', metaPrebuildLease: new Date(Date.now() + LEASE_MS) } },
+      { new: true, sort: { createdAt: 1 } }).select('+submissionPayload');
+      if (pending) await runPrebuild(pending, deps);
+      return;
+    }
+    const heartbeat = setInterval(() => Campaign.updateOne({ _id: campaign._id, deliveryJobState: 'RUNNING' },
+      { $set: { deliveryJobLease: new Date(Date.now() + 15 * 60000) } }).catch(() => {}), 30000);
+    try { await deliverCampaign(campaign, deps); }
+    catch (error) {
+      const detail = error.response?.data?.error;
+      const message = detail?.error_user_msg || detail?.message || error.message;
+      // Waiting for funds may take days; any other retryable error gets MAX_DELIVERY_ATTEMPTS tries.
+      const attempts = (campaign.deliveryAttempts || 0) + 1;
+      const retry = retryableIssue({ ...error, message }) && (fundingIssue(message) || attempts < MAX_DELIVERY_ATTEMPTS);
+      await Campaign.updateOne({ _id: campaign._id }, { $set: {
+        status: fundingIssue(message) ? 'WAITING_FOR_FUNDS' : 'DELIVERY_ERROR',
+        metaCreateError: message, metaStatusReason: message, deliveryAttempts: attempts,
+        deliveryJobState: retry ? 'QUEUED' : 'FAILED', nextDeliveryAttemptAt: new Date(Date.now() + 5 * 60000),
+      }, $unset: { deliveryJobLease: 1 } });
+    } finally { clearInterval(heartbeat); }
+  } catch (error) { console.error('[adApproval] worker:', error.message); }
+  finally { tickRunning = false; }
+}
+
 let workerStarted = false;
 function startAdApprovalWorker() {
   if (workerStarted) return;
   workerStarted = true;
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      const now = new Date();
-      // The lease recovers jobs after a process restart; the heartbeat protects long media uploads.
-      await Campaign.updateMany({ deliveryJobState: 'RUNNING', deliveryJobLease: { $lt: now } }, {
-        $set: { deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: now },
-      });
-      const campaign = await Campaign.findOneAndUpdate({ approvalStatus: 'APPROVED', paymentStatus: 'APPROVED',
-        refundedAt: null, deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: { $lte: now } },
-        { $set: { deliveryJobState: 'RUNNING', deliveryJobLease: new Date(Date.now() + 15 * 60000) } },
-        { new: true }).select('+submissionPayload');
-      if (!campaign) return;
-      const heartbeat = setInterval(() => Campaign.updateOne({ _id: campaign._id, deliveryJobState: 'RUNNING' },
-        { $set: { deliveryJobLease: new Date(Date.now() + 15 * 60000) } }).catch(() => {}), 30000);
-      try { await deliverCampaign(campaign); }
-      catch (error) {
-        const detail = error.response?.data?.error;
-        const message = detail?.error_user_msg || detail?.message || error.message;
-        // Waiting for funds may take days; any other retryable error gets MAX_DELIVERY_ATTEMPTS tries.
-        const attempts = (campaign.deliveryAttempts || 0) + 1;
-        const retry = retryableIssue({ ...error, message }) && (fundingIssue(message) || attempts < MAX_DELIVERY_ATTEMPTS);
-        await Campaign.updateOne({ _id: campaign._id }, { $set: {
-          status: fundingIssue(message) ? 'WAITING_FOR_FUNDS' : 'DELIVERY_ERROR',
-          metaCreateError: message, metaStatusReason: message, deliveryAttempts: attempts,
-          deliveryJobState: retry ? 'QUEUED' : 'FAILED', nextDeliveryAttemptAt: new Date(Date.now() + 5 * 60000),
-        }, $unset: { deliveryJobLease: 1 } });
-      } finally { clearInterval(heartbeat); }
-    } catch (error) { console.error('[adApproval] worker:', error.message); }
-    finally { running = false; }
-  };
-  const timer = setInterval(tick, 30000);
+  const timer = setInterval(() => workerTick(), 30000);
   timer.unref?.();
-  tick();
+  workerTick();
 }
-module.exports = { approveCampaign, rejectCampaign, refundFailedDelivery, retryCampaign, deliverCampaign, startAdApprovalWorker, shiftedSchedule, fundingIssue };
+module.exports = { approveCampaign, rejectCampaign, refundFailedDelivery, retryCampaign, deliverCampaign, prebuildCampaign, deleteMetaCampaign, workerTick, startAdApprovalWorker, shiftedSchedule, fundingIssue };
