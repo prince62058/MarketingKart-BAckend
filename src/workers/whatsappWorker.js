@@ -10,6 +10,16 @@ let worker = null;
 // A claim older than this belongs to a worker that died mid-send; the message may be tried again.
 const CLAIM_MS = 10 * 60 * 1000;
 
+// A campaign with nothing left queued is finished. A paused one too, once none of its messages is
+// still waiting: a Pause pressed while its last messages were going out would otherwise leave it
+// paused for good, and a Resume with nothing to send would leave it queued for good.
+const completeIfDone = async (campaignId) => {
+  const current = await whatsappCampaignModel.findById(campaignId, "stats status");
+  if (!current || !(current.stats?.queued <= 0)) return;
+  if (current.status === "PAUSED" && (await whatsappMessageModel.exists({ campaignId, status: "QUEUED" }))) return;
+  await whatsappCampaignModel.findByIdAndUpdate(campaignId, { status: "COMPLETED" });
+};
+
 const processJob = async (job) => {
   const {
     messageId,
@@ -21,6 +31,10 @@ const processJob = async (job) => {
   } = job.data;
 
   let sentToMeta = false;
+  // The number this message goes out from. Stamped on the message when it is sent, or when WhatsApp
+  // refuses it, so per-number usage, limits and logs include campaign messages, which are queued
+  // without it.
+  let phoneNumberId = null;
   try {
     const campaign = await whatsappCampaignModel.findById(campaignId, "createdBy status businessId");
     if (!campaign) throw new Error("Campaign not found");
@@ -49,6 +63,7 @@ const processJob = async (job) => {
 
     const account = await whatsappAccountModel.findOne({ userId: campaign.createdBy, status: "CONNECTED" });
     if (!account) throw new Error("WhatsApp Account not connected for this user");
+    phoneNumberId = account.phoneNumberId;
 
     const systemToken = process.env.systemUserAccessToken || process.env.SYSTEM_USER_ACCESS_TOKEN;
     let accessToken = account.accessToken;
@@ -62,7 +77,7 @@ const processJob = async (job) => {
         templateName,
         languageCode,
         components,
-        { accessToken, phoneNumberId: account.phoneNumberId }
+        { accessToken, phoneNumberId }
       );
     } catch (sendErr) {
       const code = Number(sendErr?.code || sendErr?.response?.data?.error?.code);
@@ -73,7 +88,7 @@ const processJob = async (job) => {
           templateName,
           languageCode,
           components,
-          { accessToken: systemToken, phoneNumberId: account.phoneNumberId }
+          { accessToken: systemToken, phoneNumberId }
         );
       } else {
         throw sendErr;
@@ -86,13 +101,18 @@ const processJob = async (job) => {
     // Record the send straight away, before the chat bookkeeping below, which may fail.
     const marked = await whatsappMessageModel.updateOne(
       { _id: messageId, status: "QUEUED" },
-      { $set: { status: "SENT", metaMessageId: wamid || null, sentAt: new Date(), sendingAt: null } }
+      { $set: { status: "SENT", metaMessageId: wamid || null, sentAt: new Date(), sendingAt: null, ...(phoneNumberId ? { phoneNumberId } : {}) } }
     );
     if (marked.modifiedCount) {
-      await whatsappCampaignModel.findByIdAndUpdate(campaignId, {
+      await whatsappCampaignModel.updateOne({ _id: campaignId }, {
         $inc: { "stats.sent": 1, "stats.queued": -1 },
-        $set: { status: "RUNNING" },
       });
+      // Only a campaign that is still going becomes RUNNING: a Pause made while this message was
+      // going out, or a campaign that already finished, stays as it is.
+      await whatsappCampaignModel.updateOne(
+        { _id: campaignId, status: { $nin: ["PAUSED", "COMPLETED", "FAILED"] } },
+        { $set: { status: "RUNNING" } }
+      );
     }
 
     const whatsappConversationModel = require("../models/whatsappConversationModel");
@@ -153,10 +173,7 @@ const processJob = async (job) => {
     }
 
     // Check if campaign is now fully processed (queued count = 0)
-    const updatedCampaign = await whatsappCampaignModel.findById(campaignId, "stats status");
-    if (updatedCampaign && updatedCampaign.stats.queued <= 0 && updatedCampaign.status !== "PAUSED") {
-      await whatsappCampaignModel.findByIdAndUpdate(campaignId, { status: "COMPLETED" });
-    }
+    await completeIfDone(campaignId);
 
     // Emit real-time update via Socket.IO
     if (global.io) {
@@ -245,11 +262,16 @@ const processJob = async (job) => {
         friendlyMessage = `${rawMessage} — ${details}`;
       }
 
+      // Only a message WhatsApp itself refused is put on the number. One stopped before it left (a
+      // message limit, a blocked number, an expired sign-in) never used the number, and counting it
+      // would eat into that number's daily and monthly message limits.
+      const refusedByMeta = Boolean(error?.response);
       await whatsappMessageModel.findByIdAndUpdate(messageId, {
         status: "FAILED",
         errorCode: String(rawCode),
         errorMessage: friendlyMessage,
         failedAt: new Date(),
+        ...(phoneNumberId && refusedByMeta ? { phoneNumberId } : {}),
       });
 
       await whatsappCampaignModel.findByIdAndUpdate(campaignId, {
@@ -264,10 +286,7 @@ const processJob = async (job) => {
       }
 
       // Check if campaign is fully processed even after failure
-      const updatedCampaign = await whatsappCampaignModel.findById(campaignId, "stats status");
-      if (updatedCampaign && updatedCampaign.stats.queued <= 0 && updatedCampaign.status !== "PAUSED") {
-        await whatsappCampaignModel.findByIdAndUpdate(campaignId, { status: "COMPLETED" });
-      }
+      await completeIfDone(campaignId);
     }
 
     // Emit real-time update

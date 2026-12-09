@@ -7,11 +7,12 @@ const { PLANS, EXTRA_REPLY_RUPEES } = require("./whatsappChatbotPlanCatalog");
 
 async function ensurePlans() {
   for (const plan of PLANS) {
-    const existing = await ChatbotPlan.findOne({ code: plan.code });
+    // Lean, so a missing card line reads as missing and not as the schema's "" default.
+    const existing = await ChatbotPlan.findOne({ code: plan.code }).select("subtitle").lean();
     if (existing) {
-      if (!String(existing.subtitle || "").trim() && plan.subtitle) {
-        existing.subtitle = plan.subtitle;
-        await existing.save();
+      // Fill the card line only on a plan saved before it existed. A line the admin cleared stays clear.
+      if ((existing.subtitle === undefined || existing.subtitle === null) && plan.subtitle) {
+        await ChatbotPlan.updateOne({ _id: existing._id }, { $set: { subtitle: plan.subtitle } });
       }
       continue;
     }
@@ -81,21 +82,13 @@ async function content() {
     });
     return presentContent(settings);
   }
-  const untouched = !String(settings.greeting || "").trim() && !(settings.faqs || []).length;
-  if (untouched) {
-    settings.greeting = DEFAULT_CONTENT.greeting;
-    settings.fallbackMessage = DEFAULT_CONTENT.fallbackMessage;
-    settings.systemPrompt = DEFAULT_CONTENT.systemPrompt;
-    settings.handoffKeywords = DEFAULT_CONTENT.handoffKeywords;
-    settings.faqs = DEFAULT_CONTENT.faqs;
-    await settings.save();
-  }
+  // The defaults are only a starting point. A greeting and FAQs the admin cleared stay cleared.
   return presentContent(settings);
 }
 
 async function saveContent(body) {
   const current = await ChatbotSettings.findOne({ key: "chatbot" });
-  const base = current || new ChatbotSettings({ key: "chatbot", extraReplyRupees: EXTRA_REPLY_RUPEES });
+  const base = current || new ChatbotSettings({ key: "chatbot", extraReplyRupees: EXTRA_REPLY_RUPEES, ...DEFAULT_CONTENT });
   if (body.greeting !== undefined) base.greeting = String(body.greeting || "").trim().slice(0, 500);
   if (body.fallbackMessage !== undefined) base.fallbackMessage = String(body.fallbackMessage || "").trim().slice(0, 500);
   if (body.systemPrompt !== undefined) base.systemPrompt = String(body.systemPrompt || "").trim().slice(0, 1000);
@@ -113,7 +106,7 @@ async function saveContent(body) {
 async function extraReplyRupees() {
   let settings = await ChatbotSettings.findOne({ key: "chatbot" }).lean();
   if (!settings) {
-    settings = await ChatbotSettings.create({ key: "chatbot", extraReplyRupees: EXTRA_REPLY_RUPEES });
+    settings = await ChatbotSettings.create({ key: "chatbot", extraReplyRupees: EXTRA_REPLY_RUPEES, ...DEFAULT_CONTENT });
   }
   const amount = Number(settings.extraReplyRupees);
   if (!Number.isFinite(amount) || amount <= 0) return EXTRA_REPLY_RUPEES;
@@ -127,7 +120,7 @@ async function saveExtraReplyRupees(amount) {
   }
   const settings = await ChatbotSettings.findOneAndUpdate(
     { key: "chatbot" },
-    { $set: { extraReplyRupees: rupees }, $setOnInsert: { key: "chatbot" } },
+    { $set: { extraReplyRupees: rupees }, $setOnInsert: { key: "chatbot", ...DEFAULT_CONTENT } },
     { new: true, upsert: true }
   );
   return Number(settings.extraReplyRupees);

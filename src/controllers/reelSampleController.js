@@ -1,7 +1,9 @@
 const reelSampleModel = require("../models/reelSampleModel");
+const { deleteFileFromObjectStorage } = require("../middlewares/multer");
 
 const SLOTS = [1, 2, 3];
 const KINDS = ["ugc", "ai"];
+const MEDIA = ["video", "thumbnail"];
 
 let indexesReady = false;
 async function ensureIndexes() {
@@ -23,6 +25,22 @@ const present = (kind, slot, row) => ({
   thumbnail: (row && row.thumbnail) || "",
 });
 
+const target = (req) => {
+  const kind = String(req.params.kind || "").toLowerCase();
+  const slot = Number(req.params.slot);
+  return { kind, slot, valid: KINDS.includes(kind) && SLOTS.includes(slot) };
+};
+
+// Once the new reel or cover is saved, the one it replaced is not shown anywhere: remove it from Spaces.
+const dropReplacedMedia = (previous, saved) => {
+  for (const field of MEDIA) {
+    const old = previous && previous[field];
+    if (old && old !== ((saved && saved[field]) || "")) {
+      deleteFileFromObjectStorage(old).catch(() => {});
+    }
+  }
+};
+
 exports.listReelSamples = async (req, res) => {
   await ensureIndexes();
   const rows = await reelSampleModel.find({ kind: { $in: KINDS }, slot: { $in: SLOTS } }).lean();
@@ -38,9 +56,8 @@ exports.listReelSamples = async (req, res) => {
 
 exports.saveReelSample = async (req, res) => {
   await ensureIndexes();
-  const kind = String(req.params.kind || "").toLowerCase();
-  const slot = Number(req.params.slot);
-  if (!KINDS.includes(kind) || !SLOTS.includes(slot)) {
+  const { kind, slot, valid } = target(req);
+  if (!valid) {
     return res.status(400).json({ success: false, message: "Choose UGC or AI, and sample 1, 2, or 3." });
   }
 
@@ -56,6 +73,8 @@ exports.saveReelSample = async (req, res) => {
     return res.status(400).json({ success: false, message: "Add a title or upload a vertical reel." });
   }
 
+  const previous = video || thumbnail ? await reelSampleModel.findOne({ kind, slot }).lean() : null;
+
   // A path may appear in $set or $setOnInsert, never both: MongoDB refuses the whole update.
   const onInsert = { kind, slot };
   if (!title) onInsert.title = `Sample ${slot}`;
@@ -64,10 +83,31 @@ exports.saveReelSample = async (req, res) => {
     { $set: update, $setOnInsert: onInsert },
     { new: true, upsert: true }
   );
+  dropReplacedMedia(previous, saved);
 
   res.json({
     success: true,
     message: "Sample saved. It shows on that reel in the app now.",
+    data: present(kind, slot, saved),
+  });
+};
+
+exports.clearReelSample = async (req, res) => {
+  await ensureIndexes();
+  const { kind, slot, valid } = target(req);
+  if (!valid) {
+    return res.status(400).json({ success: false, message: "Choose UGC or AI, and sample 1, 2, or 3." });
+  }
+
+  const previous = await reelSampleModel.findOne({ kind, slot }).lean();
+  const saved = previous
+    ? await reelSampleModel.findOneAndUpdate({ kind, slot }, { $set: { video: "", thumbnail: "" } }, { new: true })
+    : null;
+  dropReplacedMedia(previous, saved);
+
+  res.json({
+    success: true,
+    message: "Sample removed. The app shows the sample photo on that reel until you upload a new one.",
     data: present(kind, slot, saved),
   });
 };

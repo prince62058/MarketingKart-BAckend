@@ -21,6 +21,7 @@ const staffModel = require("../models/staffModel");
 const userModel = require("../models/userModel");
 const jwtSecret = require("../helpers/jwtSecret");
 const { hashPassword, verifyPassword } = require("../helpers/passwordHash");
+const escapeRegex = require("../helpers/escapeRegex");
 const { checkPermissions } = require("../helpers/checkPermission");
 const permissionModel = require("../models/permissionModel");
 const internalCampiagnModel = require("../models/internalCampiagnModel");
@@ -107,6 +108,43 @@ const publicUser = (user) => {
 
 // The OTP is bound to the e-mail it was sent to; letter case and spacing must not decide whether it matches.
 const emailIdentity = (email) => String(email).trim().toLowerCase();
+
+// Same rule as utils/emailValidetionHandler, for places that answer with their own message.
+const EMAIL_PATTERN = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+const MAX_EMAIL_LENGTH = 254;
+const isValidEmail = (email) =>
+  typeof email === "string" &&
+  email.trim().length <= MAX_EMAIL_LENGTH &&
+  EMAIL_PATTERN.test(email.trim());
+
+// The whole address in any letter case: older accounts kept the case it was typed in.
+const emailInAnyCase = (email) => ({
+  $regex: `^${escapeRegex(emailIdentity(email), MAX_EMAIL_LENGTH)}$`,
+  $options: "i",
+});
+
+/**
+ * The admin account for an e-mail address, or null. Staff addresses are stored lowercased, older admin
+ * accounts as typed, and the same address can also be on a customer account, so only admin accounts
+ * count and the exact lowercased address is tried first.
+ */
+const findAdminByEmail = async (email) => {
+  if (!isValidEmail(email)) return null;
+  const normalized = emailIdentity(email);
+  return (
+    (await userModel.findOne({ email: normalized, userType: "ADMIN" })) ||
+    (await userModel.findOne({ email: emailInAnyCase(normalized), userType: "ADMIN" }))
+  );
+};
+
+// Reads a staff record the way middlewares/adminPermission.js does.
+const staffHolds = (staff, code) => {
+  const granted = (staff?.permissions || []).map((value) => String(value).toUpperCase().replace(/\s+/g, "_"));
+  return staff?.isActive !== false && (granted.includes("ALL") || granted.includes("*") || granted.includes(code));
+};
+
+// Checked when no admin account matches, so a miss takes about as long as a wrong password.
+const UNUSED_PASSWORD_HASH = `scrypt$${"0".repeat(32)}$${"0".repeat(128)}`;
 
 const badRequest = (res, message) =>
   res
@@ -244,21 +282,77 @@ exports.verifyOtp = async (req, res) => {
 
 exports.updateProfile = async (req, res) => {
   const { name, email, mobile } = req.body;
+  // userMid put the account named in the URL in req.user; the caller is req.authUser.
+  const caller = req.authUser || req.user;
+  const target = req.user;
+  // A refused request also removes the picture it just uploaded, and leaves the current one in place.
+  const refuse = (status, message) => {
+    if (req.file?.location) deleteFileFromObjectStorage(req.file.location);
+    return res
+      .status(status)
+      .json(responseBuilder(apiResponseStatusCode[status === 403 ? 401 : 400], message));
+  };
+
+  let callerIsAdmin = caller?.userType === "ADMIN";
+  if (callerIsAdmin) {
+    // An admin account without a staff record is a super admin. A staff member needs the USERS
+    // permission to edit someone else, and only a super admin edits another admin account.
+    const staff = await staffModel.findOne({ userId: caller._id }).select("isActive permissions").lean();
+    if (staff) {
+      const editsAnotherAccount = String(target._id) !== String(caller._id);
+      if (editsAnotherAccount && !staffHolds(staff, "USERS")) {
+        return refuse(403, "You do not have permission for this");
+      }
+      if (editsAnotherAccount && target.userType === "ADMIN") {
+        return refuse(403, "Only a super admin can edit an admin account");
+      }
+      // A switched-off staff member keeps only what an account owner may change.
+      if (staff.isActive === false) callerIsAdmin = false;
+    }
+  }
+
+  const updateData = {};
+  if (name !== undefined) updateData.name = name;
+  // Email and mobile are how an account is looked up at login, and a changed mobile would skip the
+  // OTP check. Only an admin may change them; owners change their name and picture.
+  if (callerIsAdmin) {
+    if (email !== undefined) {
+      const newEmail = email === null ? "" : typeof email === "string" ? emailIdentity(email) : null;
+      const currentEmail = target.email ? emailIdentity(target.email) : "";
+      if (newEmail === "") {
+        // A blank e-mail clears it, as before (an account without one stays as it is), except on an
+        // admin account, which signs in with it.
+        if (currentEmail) {
+          if (target.userType === "ADMIN") return refuse(400, "An admin account needs an email address to sign in");
+          updateData.email = null;
+        }
+      } else if (newEmail !== currentEmail) {
+        if (!isValidEmail(newEmail)) return refuse(400, "Please enter a valid email address");
+        const emailTaken = await userModel.exists({ _id: { $ne: target._id }, email: emailInAnyCase(newEmail) });
+        if (emailTaken) return refuse(409, "Another account already uses this email");
+        updateData.email = newEmail;
+      }
+    }
+    if (mobile === null || mobile === "") {
+      updateData.mobile = null;
+    } else if (mobile !== undefined) {
+      const newMobile = normalizeMobileNumber(mobile);
+      if (!newMobile) return refuse(400, "Please enter a valid 10-digit mobile number");
+      if (newMobile !== target.mobile) {
+        const mobileTaken = await userModel.exists({ _id: { $ne: target._id }, mobile: newMobile });
+        if (mobileTaken) return refuse(409, "Another account already uses this mobile number");
+        updateData.mobile = newMobile;
+      }
+    }
+  }
+
   let image = req.file ? req.file.location : (req.body.image !== undefined ? req.body.image : req.user?.image);
   if (req.file && req.user?.image != null) {
     deleteFileFromObjectStorage(req.user.image);
   }
-  const updateData = {};
-  if (name !== undefined) updateData.name = name;
   if (image !== undefined) updateData.image = image;
-  // Email and mobile are how an account is looked up at login, and a changed mobile would skip the
-  // OTP check. Only an admin may change them; owners change their name and picture.
-  if ((req.authUser || req.user)?.userType === "ADMIN") {
-    if (email !== undefined) updateData.email = email;
-    if (mobile !== undefined) updateData.mobile = mobile;
-  }
 
-  let userFind = await userService.updateUser(req.user?._id, updateData);
+  let userFind = await userService.updateUser(target._id, updateData);
   return res
     .status(statusCodes.OK)
     .json(
@@ -552,6 +646,11 @@ exports.sendOtpForEmail = async (req, res) => {
   if (validateEmail(email, res)) return;
 
   let user = await userService.checkData({ email: email });
+  // An admin address typed in another letter case is that admin's, so the code lands on the account
+  // verifyAdminEmailOtp checks, not on a new one.
+  if (!user) {
+    user = await findAdminByEmail(email);
+  }
   if (!user) {
     user = await userService.mobileLogIn({ email: email });
   }
@@ -806,9 +905,10 @@ exports.adminLogIn = async (req, res) => {
       .status(statusCodes["Bad Request"])
       .json(responseBuilder(apiResponseStatusCode[400], "email is required"));
   }
-  if (typeof email !== "string" || validateEmail(email, res)) {
-    if (!res.headersSent) return res.status(statusCodes["Bad Request"]).json(responseBuilder(apiResponseStatusCode[400], "Please Provide Valied Admin Email"));
-    return;
+  if (!isValidEmail(email)) {
+    return res
+      .status(statusCodes["Bad Request"])
+      .json(responseBuilder(apiResponseStatusCode[400], "Please enter a valid email address"));
   }
   if (!password || typeof password !== "string") {
     return res
@@ -818,38 +918,26 @@ exports.adminLogIn = async (req, res) => {
       );
   }
 
-  let user = await userService.checkData({ email: email });
+  // One answer for an unknown e-mail, a customer account and a wrong password, so the form does not
+  // tell anyone which addresses are admin accounts. The password is used exactly as typed.
+  const invalidLogin = () =>
+    res
+      .status(statusCodes["Bad Request"])
+      .json(responseBuilder(apiResponseStatusCode[400], "Invalid email or password"));
+
+  const user = await findAdminByEmail(email);
   if (!user) {
-    return res
-      .status(statusCodes["Bad Request"])
-      .json(
-        responseBuilder(
-          apiResponseStatusCode[400],
-          "Please Provide Valied Admin Email",
-        ),
-      );
-  }
-  if (user?.userType != "ADMIN") {
-    return res
-      .status(statusCodes["Bad Request"])
-      .json(
-        responseBuilder(apiResponseStatusCode[400], "You Are Not Valied Admin"),
-      );
-  }
-  // A disabled account or a deactivated staff member cannot sign in.
-  const staffRecord = await staffModel.findOne({ userId: user._id }).select("isActive").lean();
-  if (user.disable || (staffRecord && staffRecord.isActive === false)) {
-    return res.status(403).json(responseBuilder(apiResponseStatusCode[401], "This admin account is disabled"));
+    verifyPassword(password, UNUSED_PASSWORD_HASH);
+    return invalidLogin();
   }
   if (!(await checkPassword(user, password))) {
-    return res
-      .status(statusCodes["Bad Request"])
-      .json(
-        responseBuilder(
-          apiResponseStatusCode[400],
-          "Please Provide Valied Email And Password",
-        ),
-      );
+    return invalidLogin();
+  }
+  // A disabled account or a deactivated staff member cannot sign in. Checked after the password, so
+  // only someone who knows it learns that the account is switched off.
+  const staffRecord = await staffModel.findOne({ userId: user._id }).select("isActive permissions").lean();
+  if (user.disable || (staffRecord && staffRecord.isActive === false)) {
+    return res.status(403).json(responseBuilder(apiResponseStatusCode[401], "This admin account is disabled"));
   }
   const generate = await jwt.sign(
     { User: user._id, userType: "ADMIN" },
@@ -858,15 +946,14 @@ exports.adminLogIn = async (req, res) => {
       expiresIn: "30d",
     },
   );
-  let permission = await staffModel.findOne({ userId: user?._id });
   const userData = publicUser(user);
   userData.token = generate;
-  userData.permission = permission?.permissions || ["ALL"];
-  userData.staffId = permission?._id || "";
+  userData.permission = staffRecord?.permissions || ["ALL"];
+  userData.staffId = staffRecord?._id || "";
 
   if (fcm) {
     await userModel.updateOne(
-      { email },
+      { _id: user._id },
       { $addToSet: { adminFcm: fcm } },
     );
   }
@@ -883,26 +970,28 @@ exports.verifyAdminEmailOtp = async (req, res) => {
   if (!email) {
     return badRequest(res, "email is required");
   }
-  if (validateEmail(email, res)) return;
+  if (!isValidEmail(email)) {
+    return badRequest(res, "Please enter a valid email address");
+  }
   if (!entered) {
     return badRequest(res, "otp is required");
   }
-  let user = await userService.checkData({ email: email });
-  if (!user) {
-    return badRequest(res, "Register You Email");
-  }
   // Only an admin account may sign in here. Without this any customer with an email address could
-  // collect an admin-signed token.
-  if (user.userType !== "ADMIN") {
-    return badRequest(res, "You Are Not Valied Admin");
-  }
-  if (user.disable) {
-    return badRequest(res, "Ban Your Acount");
+  // collect an admin-signed token. An unknown address and a customer address get the same answer.
+  const user = await findAdminByEmail(email);
+  if (!user) {
+    return badRequest(res, "Invalid email or OTP");
   }
 
   const result = await otpService.verifyOtp(user, emailIdentity(email), entered);
   if (!result.ok) {
     return badRequest(res, otpService.verifyFailureMessage(result.reason));
+  }
+
+  // Same refusal as the password login: a disabled account or a deactivated staff member cannot sign in.
+  const staff = await staffModel.findOne({ userId: user._id }).select("isActive permissions").lean();
+  if (user.disable || (staff && staff.isActive === false)) {
+    return res.status(403).json(responseBuilder(apiResponseStatusCode[401], "This admin account is disabled"));
   }
 
   const generate = await jwt.sign(
@@ -914,7 +1003,6 @@ exports.verifyAdminEmailOtp = async (req, res) => {
   );
 
   // Same permissions the password login would give this account.
-  const staff = await staffModel.findOne({ userId: user._id });
   const userData = publicUser(user);
   userData.token = generate;
   userData.permission = staff?.permissions || ["ALL"];
@@ -1163,7 +1251,10 @@ exports.getByIdUserForAdmin = async (req, res) => {
       await Promise.all([
         businessModel
           .find(businessFilter)
-          .populate("businessCategoryId cityId stateId userId"),
+          // The Meta access tokens stay on the server; the owner is named, not sent whole.
+          .select("-metaAccessToken -pageAccessToken")
+          .populate("businessCategoryId cityId stateId")
+          .populate("userId", "name email mobile userType"),
         businessModel.countDocuments(businessFilter),
         businessModel.countDocuments({
           ...businessFilter,

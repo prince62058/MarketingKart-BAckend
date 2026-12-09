@@ -339,20 +339,25 @@ exports.updateGoogleAdsInquiryStatus = async (req, res) => {
       targetLocation,
     } = req.body;
 
+    // A non-string value (null, a number, an object) goes to the schema as is, so it is cast or refused
+    // with a 400 below instead of failing on .trim().
+    const text = (value) => (typeof value === "string" ? value.trim() : value);
+
     const updateData = {};
     if (status !== undefined) updateData.status = status;
     if (notes !== undefined) updateData.notes = notes;
     if (assignedStaff !== undefined) updateData.assignedStaff = assignedStaff;
-    if (businessName !== undefined) updateData.businessName = businessName.trim();
-    if (contactPerson !== undefined) updateData.contactPerson = contactPerson.trim();
-    if (phone !== undefined) updateData.phone = phone.trim();
-    if (email !== undefined) updateData.email = email.trim();
-    if (websiteUrl !== undefined) updateData.websiteUrl = websiteUrl.trim();
-    if (campaignGoal !== undefined) updateData.campaignGoal = campaignGoal.trim();
-    if (monthlyBudget !== undefined) updateData.monthlyBudget = monthlyBudget.trim();
-    if (targetLocation !== undefined) updateData.targetLocation = targetLocation.trim();
+    if (businessName !== undefined) updateData.businessName = text(businessName);
+    if (contactPerson !== undefined) updateData.contactPerson = text(contactPerson);
+    if (phone !== undefined) updateData.phone = text(phone);
+    if (email !== undefined) updateData.email = text(email);
+    if (websiteUrl !== undefined) updateData.websiteUrl = text(websiteUrl);
+    if (campaignGoal !== undefined) updateData.campaignGoal = text(campaignGoal);
+    if (monthlyBudget !== undefined) updateData.monthlyBudget = text(monthlyBudget);
+    if (targetLocation !== undefined) updateData.targetLocation = text(targetLocation);
 
-    const updated = await GoogleAdsInquiry.findByIdAndUpdate(id, updateData, { new: true });
+    // Validators run so an unknown status or a blanked required field is refused, not saved.
+    const updated = await GoogleAdsInquiry.findByIdAndUpdate(id, updateData, { new: true, runValidators: true });
 
     if (!updated) {
       return res.status(404).json({
@@ -367,6 +372,12 @@ exports.updateGoogleAdsInquiryStatus = async (req, res) => {
       data: updated,
     });
   } catch (error) {
+    if (error?.name === "ValidationError" || error?.name === "CastError") {
+      return res.status(400).json({
+        success: false,
+        message: error.message,
+      });
+    }
     res.status(500).json({
       success: false,
       message: error.message,

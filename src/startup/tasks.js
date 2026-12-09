@@ -8,7 +8,6 @@ const { seedAdTypesAndPlans } = require("./seedAdTypesAndPlans");
 const { ensureUserIndexes } = require("./ensureUserIndexes");
 const { seedCompanySettingsIfMissing } = require("./seedCompanySettings");
 const { seedFaqsIfEmpty } = require("./seedFaqs");
-const { seedContactUsIfEmpty } = require("./seedContactUs");
 const { seedWhatsAppPlansIfEmpty } = require("./seedWhatsAppPlans");
 const { seedRcsPlansIfEmpty } = require("./seedRcsPlans");
 const { seedAiVideoPricingIfMissing } = require("./seedAiVideoPricing");
@@ -34,7 +33,6 @@ async function initializeBackgroundTasks() {
         await seedAdminIfEmpty();
         await seedAdTypesAndPlans();
         await seedFaqsIfEmpty();
-        await seedContactUsIfEmpty();
         await seedWhatsAppPlansIfEmpty();
         try {
             const chatbotAccess = require("../services/whatsappChatbotAccess");

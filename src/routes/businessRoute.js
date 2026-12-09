@@ -8,6 +8,11 @@ const { authUser, adminOnly } = require("../middlewares/authMidd");
 const { requireBusinessAccess } = require("../middlewares/businessAccessMidd");
 const asyncHandler = require("../utils/asyncHandler");
 const { staffMid } = require("../middlewares/staffMidd");
+const { requirePermission } = require("../middlewares/adminPermission");
+
+// Admin writes on a business need the panel's BUSINESS code. The admin GET lists stay adminOnly:
+// the dashboard reads them for every staff member.
+const manageBusiness = [adminOnly, requirePermission("BUSINESS")];
 
 router.post(
   "/business/createBussiness",
@@ -45,7 +50,7 @@ router.put(
 );
 router.put(
   "/business/disableBussiness/:businessId",
-  adminOnly,
+  manageBusiness,
   asyncHandler(businessMid),
   asyncHandler(controller.disableBusiness)
 );
@@ -80,37 +85,38 @@ router.get(
 
 router.put(
   "/business/updateBusinessStatus",
-  adminOnly,
+  manageBusiness,
   asyncHandler(controller.updateBusinessStatus)
 );
 
 router.put(
   "/business/addBusinessFollowUp",
-  adminOnly,
+  manageBusiness,
   asyncHandler(controller.addBusinessFollowUp)
 );
 
 router.delete(
   "/business/deleteBusinessFollowUp",
-  adminOnly,
+  manageBusiness,
   asyncHandler(controller.deleteBusinessFollowUp)
 );
 
 router.put(
   "/business/assignBusiness",
-  adminOnly,
+  manageBusiness,
   asyncHandler(controller.assignBusiness)
 );
 
 router.delete(
   "/business/deleteBusiness",
-  adminOnly,
+  manageBusiness,
   asyncHandler(controller.deleteBusiness)
 );
 
 router.post(
   "/business/linkMetaAd",
   adminOnly,
+  requirePermission("ADS"),
   asyncHandler(controller.linkMetaAd)
 );
 
@@ -123,7 +129,7 @@ router.post(
 
 router.post(
   "/business/forceLinkFacebookPage",
-  adminOnly,
+  manageBusiness,
   asyncHandler(controller.forceLinkFacebookPage)
 );
 

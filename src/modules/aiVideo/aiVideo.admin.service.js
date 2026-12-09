@@ -41,38 +41,86 @@ const userLookup = [
 
 const userView = { id: "$user._id", name: "$user.name", mobile: "$user.mobile", email: "$user.email" };
 
+// Fields that hold a phone number. Mobiles are stored as 10 digits, so a number typed as
+// "+91 98765 43210" or "98765-43210" is also searched by its digits.
+const PHONE_FIELDS = new Set(["$user.mobile", "$enterprise.phone"]);
+
+function phoneDigits(text) {
+  if (!/^[\d\s+().-]+$/.test(text)) return "";
+  let digits = text.replace(/\D/g, "");
+  if (/^\s*\+\s*91/.test(text)) digits = digits.slice(2);
+  return digits.slice(-10);
+}
+
 function searchStage(search, fields) {
   const text = String(search || "").trim();
   if (!text) return [];
   const regex = escapeRegex(text.slice(0, 80));
-  return [
-    {
-      $match: {
-        $or: fields.map(field => ({
-          $expr: { $regexMatch: { input: { $toString: { $ifNull: [field, ""] } }, regex, options: "i" } },
-        })),
-      },
-    },
-  ];
+  const matches = pattern => field => ({
+    $expr: { $regexMatch: { input: { $toString: { $ifNull: [field, ""] } }, regex: pattern, options: "i" } },
+  });
+  const clauses = fields.map(matches(regex));
+  const digits = phoneDigits(text);
+  if (digits && digits !== text) clauses.push(...fields.filter(field => PHONE_FIELDS.has(field)).map(matches(digits)));
+  return [{ $match: { $or: clauses } }];
 }
 
-const facet = ({ skip, limit }, project) => [
-  { $facet: { data: [{ $skip: skip }, { $limit: limit }, { $project: project }], total: [{ $count: "n" }] } },
+// `beforeProject` runs on the page's rows only, after skip and limit.
+const facet = ({ skip, limit }, project, beforeProject = []) => [
+  { $facet: { data: [{ $skip: skip }, { $limit: limit }, ...beforeProject, { $project: project }], total: [{ $count: "n" }] } },
 ];
+
+// Sorts and pages first, then joins the customer for the rows on the page only. A search that reads
+// customer fields needs them on every row, so only then does the join come before paging.
+function pagedWithUser(p, { search, searchFields = [], sort, project }) {
+  const searching = searchStage(search, searchFields);
+  if (searching.length && searchFields.some(field => field.startsWith("$user."))) {
+    return [...userLookup, ...searching, { $sort: sort }, ...facet(p, project)];
+  }
+  return [...searching, { $sort: sort }, ...facet(p, project, userLookup)];
+}
 
 async function listEmbedded({ path, match, sort, search, searchFields, project, query }) {
   const p = paging(query);
   const pipeline = [
     { $unwind: `$${path}` },
     ...(match && Object.keys(match).length ? [{ $match: match }] : []),
-    ...userLookup,
-    ...searchStage(search, searchFields),
-    { $sort: sort },
-    ...facet(p, project),
+    ...pagedWithUser(p, { search, searchFields, sort, project }),
   ];
   const [result] = await Studio.aggregate(pipeline);
   return { rows: result.data, total: (result.total[0] && result.total[0].n) || 0, p };
 }
+
+// The credits a studio can really use, as the customer's app shows them after creditsLedger.sweep:
+// a studio that tracks purchases counts only its unexpired lots (never less than what a rendering
+// video has locked); any other studio counts its plain balance.
+function usableCredits(now) {
+  const lots = { $ifNull: ["$creditLots", []] };
+  const fresh = {
+    $filter: { input: lots, as: "lot", cond: { $and: [{ $gt: ["$$lot.remaining", 0] }, { $gt: ["$$lot.expiresAt", now] }] } },
+  };
+  return {
+    $cond: [
+      { $gt: [{ $size: lots }, 0] },
+      { $max: [{ $reduce: { input: fresh, initialValue: 0, in: { $add: ["$$value", "$$this.remaining"] } } }, { $ifNull: ["$creditHolds", 0] }] },
+      { $ifNull: ["$credits", 0] },
+    ],
+  };
+}
+
+const holdsOf = studio => Math.max(0, Math.floor(Number(studio && studio.creditHolds) || 0));
+
+// The same figure for one loaded studio, worked out without writing to it.
+function usableCreditsOf(studio) {
+  if (!Array.isArray(studio.creditLots) || studio.creditLots.length === 0) return studio.credits;
+  return Math.max(logic.lotBalance(studio.creditLots), holdsOf(studio));
+}
+
+// The dashboard counts Indian days, so a video made at 1 am IST is on that date, not the day before.
+const IST_TIMEZONE = "Asia/Kolkata";
+const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+const istDay = time => new Date(time + IST_OFFSET_MS).toISOString().slice(0, 10);
+const istDayStart = time => new Date(Date.parse(`${istDay(time)}T00:00:00.000Z`) - IST_OFFSET_MS);
 
 function dateRange(query, field) {
   const range = {};
@@ -85,14 +133,31 @@ function dateRange(query, field) {
 // Overview and health
 // ---------------------------------------------------------------------------
 
+const PRESENTER_NAMES = { priya: "Priya", raj: "Raj" };
+
+// Green only when the look chosen for the presenter is the one videos really use. resolvePresenter
+// quietly falls back to another look, so a missing choice would otherwise look healthy.
+async function presenterCheck(name) {
+  const [look, wanted] = await Promise.all([catalog.resolvePresenter(name), catalog.presetCandidates(name)]);
+  if (look.avatarId === wanted[0]) return { ok: true, avatarId: look.avatarId };
+  let using = `HeyGen's public look ${look.avatarId}`;
+  if (wanted.includes(look.avatarId)) using = `the backup look ${look.avatarId}`;
+  else if (name !== "priya" && (await catalog.presetCandidates("priya")).includes(look.avatarId)) using = `Priya's look ${look.avatarId}`;
+  return {
+    ok: false,
+    avatarId: look.avatarId,
+    fallback: true,
+    message: `The look set for ${PRESENTER_NAMES[name] || name} (${wanted[0]}) is missing or not ready, so videos use ${using} instead.`,
+  };
+}
+
 async function health() {
   const service = require("./aiVideo.service");
   const provider = await service.providerStatus();
   const presenters = {};
-  for (const name of ["priya", "raj"]) {
+  for (const name of Object.keys(PRESENTER_NAMES)) {
     try {
-      const look = await catalog.resolvePresenter(name);
-      presenters[name] = { ok: true, avatarId: look.avatarId };
+      presenters[name] = await presenterCheck(name);
     } catch (error) {
       presenters[name] = { ok: false, message: error.message };
     }
@@ -104,11 +169,26 @@ async function health() {
   } catch (error) {
     logger.warn(`[AI VIDEO ADMIN] payments module unavailable: ${error.message}`);
   }
-  const storage = Boolean(process.env.DO_SPACES_KEY && process.env.DO_SPACES_SECRET && process.env.DO_SPACES_BUCKET && process.env.DO_SPACES_ENDPOINT);
+  const storageEnv = Boolean(process.env.DO_SPACES_KEY && process.env.DO_SPACES_SECRET && process.env.DO_SPACES_BUCKET && process.env.DO_SPACES_ENDPOINT);
+  // A finished video whose copy never reached our storage plays from HeyGen's link, which expires.
+  // Any such video in the last 7 days means uploads are failing even though the settings exist.
+  const since7 = new Date(Date.now() - 7 * DAY_MS);
+  const [failures] = await Studio.aggregate([
+    { $match: { projects: { $elemMatch: { status: "Completed", completedAt: { $gte: since7 }, providerUrlAt: { $type: "date" } } } } },
+    { $unwind: "$projects" },
+    { $match: { "projects.status": "Completed", "projects.completedAt": { $gte: since7 }, "projects.providerUrlAt": { $type: "date" } } },
+    { $count: "n" },
+  ]);
+  const storageFailures = (failures && failures.n) || 0;
   return {
     provider,
     presenters,
-    config: { scriptWriter: require("../../services/ai/aiGateway").available(), storage, payments },
+    config: {
+      scriptWriter: require("../../services/ai/aiGateway").available(),
+      storage: storageEnv && storageFailures === 0,
+      storageFailures,
+      payments,
+    },
   };
 }
 
@@ -117,9 +197,13 @@ async function overview() {
   const since7 = new Date(now - 7 * DAY_MS);
   const since24 = new Date(now - DAY_MS);
   const since30 = new Date(now - 30 * DAY_MS);
+  // The chart's 7 bars are today and the 6 days before it, as Indian dates.
+  const chartFrom = istDayStart(now - 6 * DAY_MS);
+  // A checkout left unpaid this long is abandoned (the app stops offering it), so it is not money still to come.
+  const staleBefore = new Date(now - logic.STALE_ORDER_MS);
 
   const [studioTotals, voiceovers, byStatus, perDay, renderTimes, avatarGroups, orderGroups, enterpriseGroups, recentFailures, current] = await Promise.all([
-    Studio.aggregate([{ $group: { _id: null, studios: { $sum: 1 }, credits: { $sum: "$credits" }, users: { $addToSet: "$userId" } } }]),
+    Studio.aggregate([{ $group: { _id: null, studios: { $sum: 1 }, credits: { $sum: usableCredits(new Date(now)) }, users: { $addToSet: "$userId" } } }]),
     Studio.aggregate([{ $project: { n: { $size: { $ifNull: ["$voiceovers", []] } } } }, { $group: { _id: null, total: { $sum: "$n" } } }]),
     Studio.aggregate([
       { $unwind: "$projects" },
@@ -127,8 +211,13 @@ async function overview() {
     ]),
     Studio.aggregate([
       { $unwind: "$projects" },
-      { $match: { "projects.createdAt": { $gte: since7 } } },
-      { $group: { _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$projects.createdAt" } }, status: "$projects.status" }, count: { $sum: 1 } } },
+      { $match: { "projects.createdAt": { $gte: chartFrom } } },
+      {
+        $group: {
+          _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$projects.createdAt", timezone: IST_TIMEZONE } }, status: "$projects.status" },
+          count: { $sum: 1 },
+        },
+      },
     ]),
     Studio.aggregate([
       { $unwind: "$projects" },
@@ -142,6 +231,7 @@ async function overview() {
     ]),
     Studio.aggregate([
       { $unwind: "$orders" },
+      { $match: { $or: [{ "orders.status": { $ne: "pending_payment" } }, { "orders.createdAt": { $gte: staleBefore } }] } },
       { $group: { _id: "$orders.status", count: { $sum: 1 }, amount: { $sum: { $ifNull: ["$orders.price", 0] } } } },
     ]),
     Studio.aggregate([{ $match: { "enterprise.status": { $exists: true, $ne: null } } }, { $group: { _id: "$enterprise.status", count: { $sum: 1 } } }]),
@@ -169,7 +259,7 @@ async function overview() {
 
   const days = [];
   for (let i = 6; i >= 0; i--) {
-    const day = new Date(now - i * DAY_MS).toISOString().slice(0, 10);
+    const day = istDay(now - i * DAY_MS);
     const rows = perDay.filter(row => row._id.day === day);
     const count = status => (rows.find(row => row._id.status === status) || { count: 0 }).count;
     days.push({ day, created: rows.reduce((sum, row) => sum + row.count, 0), failed: count("Failed"), completed: count("Completed") });
@@ -228,6 +318,10 @@ function shapeVideo(row) {
     error: project.error || null,
     cost: project.cost ?? null,
     refunded: Boolean(project.refunded),
+    // "on_complete" videos are charged only when the file is ready: one that never finished was
+    // never charged, so its `refunded` flag does not mean credits went back.
+    billing: project.billing || null,
+    charged: Boolean(project.charged),
     providerVideoId: project.heygenVideoId || null,
     renderSeconds: started && finished ? Math.round((finished - started) / 1000) : null,
     createdAt: project.createdAt,
@@ -276,7 +370,10 @@ async function listAvatars(query = {}) {
     previewUrl: row.avatar.previewUrl || null,
     error: row.avatar.error || null,
     cost: row.avatar.cost ?? null,
+    refunded: Boolean(row.avatar.refunded),
     providerGroupId: row.avatar.heygenGroupId || null,
+    // Status and consent refresh only when the customer opens their studio; this says how fresh they are.
+    lastCheckedAt: row.avatar.lastCheckedAt || null,
     createdAt: row.avatar.createdAt || null,
   }));
   return pageResult({ data, total }, p);
@@ -285,27 +382,34 @@ async function listAvatars(query = {}) {
 async function listStudios(query = {}) {
   const p = paging(query);
   const plan = query.plan ? { plan: String(query.plan) } : {};
+  const now = new Date();
+  const byCredits = query.sort === "credits";
   const pipeline = [
     ...(Object.keys(plan).length ? [{ $match: plan }] : []),
-    ...userLookup,
-    ...searchStage(query.search, ["$user.name", "$user.email", "$user.mobile", "$businessId", "$_id"]),
-    { $sort: query.sort === "credits" ? { credits: -1 } : { updatedAt: -1 } },
-    ...facet(p, {
-      _id: 0,
-      studioId: "$_id",
-      businessId: 1,
-      user: userView,
-      credits: 1,
-      plan: 1,
-      planRenewsAt: 1,
-      createdAt: 1,
-      updatedAt: 1,
-      counts: {
-        videos: { $size: { $ifNull: ["$projects", []] } },
-        // The two stock presenters are in every studio, so only avatars a customer made are counted.
-        avatars: { $size: { $filter: { input: { $ifNull: ["$avatars", []] }, cond: { $ne: ["$$this.kind", "studio"] } } } },
-        voiceovers: { $size: { $ifNull: ["$voiceovers", []] } },
-        orders: { $size: { $ifNull: ["$orders", []] } },
+    // "Most credits" ranks by what each studio can still use, the number the list shows.
+    ...(byCredits ? [{ $addFields: { usableCredits: usableCredits(now) } }] : []),
+    ...pagedWithUser(p, {
+      search: query.search,
+      searchFields: ["$user.name", "$user.email", "$user.mobile", "$businessId", "$_id"],
+      sort: byCredits ? { usableCredits: -1, _id: -1 } : { updatedAt: -1, _id: -1 },
+      project: {
+        _id: 0,
+        studioId: "$_id",
+        businessId: 1,
+        user: userView,
+        // Expired purchased credits are left out, as the customer's app leaves them out.
+        credits: usableCredits(now),
+        plan: 1,
+        planRenewsAt: 1,
+        createdAt: 1,
+        updatedAt: 1,
+        counts: {
+          videos: { $size: { $ifNull: ["$projects", []] } },
+          // The two stock presenters are in every studio, so only avatars a customer made are counted.
+          avatars: { $size: { $filter: { input: { $ifNull: ["$avatars", []] }, cond: { $ne: ["$$this.kind", "studio"] } } } },
+          voiceovers: { $size: { $ifNull: ["$voiceovers", []] } },
+          orders: { $size: { $ifNull: ["$orders", []] } },
+        },
       },
     }),
   ];
@@ -327,7 +431,11 @@ async function getStudio(studioId) {
     studioId: String(studio._id),
     businessId: studio.businessId || null,
     user: user ? { id: String(user._id), name: user.name, mobile: user.mobile, email: user.email } : null,
-    credits: studio.credits,
+    // Expired purchases are left out, so the admin sees the balance the customer's app shows. Only
+    // read here: looking at a studio never rewrites its balance.
+    credits: usableCreditsOf(studio),
+    // Part of `credits` locked by videos still rendering; it cannot be removed or spent elsewhere.
+    creditHolds: holdsOf(studio),
     plan: studio.plan,
     planRenewsAt: studio.planRenewsAt || null,
     goal: studio.goal || null,
@@ -380,10 +488,14 @@ async function listEnterprise(query = {}) {
   const p = paging(query);
   const pipeline = [
     { $match: { "enterprise.status": status || { $exists: true, $ne: null } } },
-    ...userLookup,
-    ...searchStage(query.search, ["$enterprise.name", "$enterprise.phone", "$enterprise.company", "$user.name", "$user.mobile", "$user.email"]),
-    { $sort: { updatedAt: -1 } },
-    ...facet(p, { _id: 0, studioId: "$_id", businessId: 1, user: userView, enterprise: 1, updatedAt: 1 }),
+    // Newest request first. The studio's own updatedAt moves on every render and credit spend, so it
+    // is not used; requests made before requestedAt was recorded have none and come last.
+    ...pagedWithUser(p, {
+      search: query.search,
+      searchFields: ["$enterprise.name", "$enterprise.phone", "$enterprise.company", "$user.name", "$user.mobile", "$user.email"],
+      sort: { "enterprise.requestedAt": -1, _id: -1 },
+      project: { _id: 0, studioId: "$_id", businessId: 1, user: userView, enterprise: 1 },
+    }),
   ];
   const [result] = await Studio.aggregate(pipeline);
   const data = result.data.map(row => ({
@@ -395,9 +507,26 @@ async function listEnterprise(query = {}) {
     company: row.enterprise.company || null,
     status: row.enterprise.status,
     note: row.enterprise.note || null,
-    requestedAt: row.updatedAt,
+    requestedAt: row.enterprise.requestedAt || null,
   }));
   return pageResult({ data, total: (result.total[0] && result.total[0].n) || 0 }, p);
+}
+
+// The customer each audit row is about, looked up once for the whole page. A row that names only
+// the studio is traced to the studio's owner.
+async function auditCustomers(rows) {
+  const valid = id => Boolean(id) && mongoose.isValidObjectId(id);
+  const studioIds = [...new Set(rows.filter(row => !valid(row.userId) && valid(row.studioId)).map(row => String(row.studioId)))];
+  const studios = studioIds.length ? await Studio.find({ _id: { $in: studioIds } }).select("userId").lean() : [];
+  const ownerOf = new Map(studios.map(studio => [String(studio._id), String(studio.userId)]));
+  const userIdOf = row => (valid(row.userId) ? String(row.userId) : ownerOf.get(String(row.studioId)) || null);
+  const userIds = [...new Set(rows.map(userIdOf).filter(Boolean))];
+  const users = userIds.length ? await User.find({ _id: { $in: userIds } }).select("name mobile").lean() : [];
+  const byId = new Map(users.map(user => [String(user._id), user]));
+  return row => {
+    const user = byId.get(userIdOf(row));
+    return user ? { id: String(user._id), name: user.name || null, mobile: user.mobile || null } : null;
+  };
 }
 
 async function listAudit(query = {}) {
@@ -409,12 +538,20 @@ async function listAudit(query = {}) {
     settings.Audit.find(filter).sort({ at: -1 }).skip(p.skip).limit(p.limit).lean(),
     settings.Audit.countDocuments(filter),
   ]);
-  return pageResult({ data: data.map(row => ({ ...row, id: String(row._id), _id: undefined })), total }, p);
+  const customerOf = await auditCustomers(data);
+  return pageResult({ data: data.map(row => ({ ...row, id: String(row._id), _id: undefined, customer: customerOf(row) })), total }, p);
 }
 
 // ---------------------------------------------------------------------------
 // Actions (all audited)
 // ---------------------------------------------------------------------------
+
+// Credits locked by a rendering video are kept for it, so a removal can take only what is left.
+function notEnoughToRemove(balance, locked) {
+  if (!locked) return httpError(400, "That is more credits than this studio has.");
+  const free = Math.max(0, (Number(balance) || 0) - locked);
+  return httpError(400, `${locked} credits are locked by a video that is rendering, so at most ${free} can be removed now.`);
+}
 
 async function adjustCredits({ admin, studioId, amount, reason }) {
   const delta = Number(amount);
@@ -424,26 +561,37 @@ async function adjustCredits({ admin, studioId, amount, reason }) {
   }
   if (note.length < 3) throw httpError(400, "Add a short reason so the change can be traced later.");
   const id = objectId(studioId, "studio id");
-  const studio = await Studio.findById(id);
-  if (!studio) throw httpError(404, "Studio not found");
+  const found = await Studio.findById(id);
+  if (!found) throw httpError(404, "Studio not found");
+  // Expired purchases are dropped first, so the change starts from the balance the customer can use.
+  const studio = await creditsLedger.sweep(found);
   const tracked = Array.isArray(studio.creditLots) && studio.creditLots.length > 0;
   let updated;
   if (!tracked) {
+    // Credits locked by a rendering video stay: that video is charged from them when it finishes.
     updated = await Studio.findOneAndUpdate(
-      delta < 0 ? { _id: id, credits: { $gte: -delta } } : { _id: id },
+      delta < 0
+        ? { _id: id, $expr: { $gte: [{ $subtract: ["$credits", { $ifNull: ["$creditHolds", 0] }] }, -delta] } }
+        : { _id: id },
       { $inc: { credits: delta } },
       { new: true },
     );
-    if (!updated) throw httpError(400, "That is more credits than this studio has.");
+    if (!updated) {
+      const current = await Studio.findById(id).select("credits creditHolds").lean();
+      if (!current) throw httpError(404, "Studio not found");
+      throw notEnoughToRemove(current.credits, holdsOf(current));
+    }
   } else if (delta > 0) {
     const lot = logic.makeLot({ credits: delta, days: 30, orderId: "admin" });
     updated = await Studio.findByIdAndUpdate(id, { $inc: { credits: delta }, $push: { creditLots: lot } }, { new: true });
   } else {
     const have = logic.lotBalance(studio.creditLots);
-    if (have < -delta) throw httpError(400, "That is more credits than this studio has.");
+    const reserved = holdsOf(studio);
+    if (have - reserved < -delta) throw notEnoughToRemove(have, reserved);
     const lots = logic.consumeLots(studio.creditLots, -delta);
     updated = await Studio.findOneAndUpdate(
-      { _id: id, credits: studio.credits },
+      // No lock may start between the check and this write; an old studio may have no creditHolds field.
+      { _id: id, credits: studio.credits, creditHolds: studio.creditHolds ? studio.creditHolds : { $in: [null, 0] } },
       { $set: { credits: have + delta, creditLots: lots } },
       { new: true },
     );
@@ -456,7 +604,7 @@ async function adjustCredits({ admin, studioId, amount, reason }) {
     summary: `${delta > 0 ? "Added" : "Removed"} ${Math.abs(delta)} credits: ${note}`,
     data: { amount: delta, reason: note, before: updated.credits - delta, after: updated.credits },
   });
-  return { studioId: String(id), credits: updated.credits };
+  return { studioId: String(id), credits: updated.credits, creditHolds: holdsOf(updated) };
 }
 
 // Finds (or opens) the studio a customer's app really uses, so credits land where they will be seen.
@@ -515,6 +663,29 @@ async function setPlan({ admin, studioId, planId, days }) {
   return { studioId: String(id), plan: updated.plan, planRenewsAt: updated.planRenewsAt || null };
 }
 
+// Asks the provider about a studio's rendering videos now, the same check the customer's app makes
+// when it opens, so a video stuck in Rendering is finished (and charged) or failed (and its lock
+// released) without waiting for the customer to come back.
+async function syncVideo({ admin, studioId }) {
+  const id = objectId(studioId, "studio id");
+  const studio = await Studio.findById(id).select("userId businessId projects.id projects.status").lean();
+  if (!studio) throw httpError(404, "Studio not found");
+  if (!heygen.isConfigured()) throw httpError(503, "HEYGEN_API_KEY is not set, so videos cannot be checked with the provider.");
+  const rendering = list => (list || []).filter(project => project.status === "Rendering").map(project => project.id);
+  const before = rendering(studio.projects);
+  const settled = await require("./aiVideo.service").getStudio(studio.userId, studio.businessId);
+  const after = rendering(settled && settled.projects);
+  await settings.recordAudit(admin, "video.sync", {
+    studioId: id,
+    userId: studio.userId,
+    summary: before.length
+      ? `Checked ${before.length} rendering video(s) with the provider; ${after.length} still rendering`
+      : "Checked the studio's videos with the provider",
+    data: { rendering: before, stillRendering: after },
+  });
+  return { synced: true, rendering: after.length };
+}
+
 // For a finished video that turned out unusable. Failed renders are refunded automatically.
 async function refundVideo({ admin, studioId, projectId, reason }) {
   const id = objectId(studioId, "studio id");
@@ -571,6 +742,50 @@ async function deleteVideo({ admin, studioId, projectId }) {
   return { deleted: true };
 }
 
+// For a Razorpay order the customer paid but that still says "Awaiting payment" (the app closed
+// before confirming and no webhook arrived). Razorpay is asked again and the order is granted if a
+// completed payment is found; settling it twice is not possible.
+async function recheckOrder({ admin, studioId, orderId }) {
+  const id = objectId(studioId, "studio id");
+  const key = String(orderId || "");
+  const studio = await Studio.findById(id).select("userId orders").lean();
+  if (!studio) throw httpError(404, "Studio not found");
+  const order = key && (studio.orders || []).find(item => item.id === key || item.razorpayOrderId === key);
+  if (!order) throw httpError(404, "Order not found");
+  const orderData = {
+    orderId: order.id,
+    razorpayOrderId: order.razorpayOrderId || null,
+    price: order.price ?? null,
+    credits: order.credits ?? null,
+  };
+  let result;
+  try {
+    result = (await require("./aiVideo.service").recheckRazorpayOrder(String(id), key)) || {};
+  } catch (error) {
+    // A recheck that stops part-way may already have captured an authorized payment, so it is
+    // audited too; the admin still gets the original error.
+    await settings
+      .recordAudit(admin, "order.recheck", {
+        studioId: id,
+        userId: studio.userId,
+        summary: `Rechecked order ${order.id} with Razorpay: ${error.message}`,
+        data: { ...orderData, settled: false, paymentId: null, reason: error.message },
+      })
+      .catch(auditError => logger.warn(`[AI VIDEO ADMIN] could not audit the order recheck: ${auditError.message}`));
+    throw error;
+  }
+  const settled = Boolean(result.settled);
+  await settings.recordAudit(admin, "order.recheck", {
+    studioId: id,
+    userId: studio.userId,
+    summary: settled
+      ? `Found the Razorpay payment for order ${order.id} and settled it`
+      : `Rechecked order ${order.id} with Razorpay: ${result.reason || "no completed payment"}`,
+    data: { ...orderData, settled, paymentId: result.paymentId || null, reason: result.reason || null },
+  });
+  return { ...result, settled, studioId: String(id), orderId: order.id };
+}
+
 async function deleteAvatar({ admin, studioId, avatarId }) {
   const id = objectId(studioId, "studio id");
   const studio = await Studio.findById(id);
@@ -615,8 +830,10 @@ module.exports = {
   adjustCredits,
   adjustCreditsByMobile,
   setPlan,
+  syncVideo,
   refundVideo,
   deleteVideo,
+  recheckOrder,
   deleteAvatar,
   updateEnterprise,
   getSettings: () => settings.get({ fresh: true }),

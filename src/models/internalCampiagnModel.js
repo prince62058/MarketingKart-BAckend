@@ -158,6 +158,12 @@ const internalCampiagnModel = new mongoose.Schema(
       default: false,
     },
     mainAdId: String,
+    // Meta campaign id of a campaign linked by hand from the admin panel ("Link Meta Ad"). App
+    // campaigns keep theirs on externalCampiagnId (ExternalCampaignsModel.meta_CampaignId).
+    // select: false keeps it out of plain finds: the old budget cron in controllers/AdsChecking.js
+    // pauses any ACTIVE campaign whose doc carries a campaignId, and it must not start doing that
+    // to hand-linked campaigns now that the id is stored. Read it with .select("+campaignId").
+    campaignId: { type: String, default: null, select: false },
     headline: String,
     primaryText: String,
     adtype: {
@@ -178,6 +184,12 @@ const internalCampiagnModel = new mongoose.Schema(
     pausedByAdmin: { type: Boolean, default: false },
     metaCreateError: {
       type: String,
+      default: null,
+    },
+    // Meta's structured error behind metaCreateError (code, subcode, user title/message, trace id),
+    // so the admin can see exactly what Meta refused instead of one flattened line.
+    metaErrorDetail: {
+      type: Object,
       default: null,
     },
     // Meta's own view of this ad, refreshed on every list/detail read.
@@ -256,6 +268,7 @@ internalCampiagnModel.index({ createdAt: -1 });
 internalCampiagnModel.index({ status: 1 });
 internalCampiagnModel.index({ addTypeId: 1 });
 internalCampiagnModel.index({ businessId: 1 });
+internalCampiagnModel.index({ campaignId: 1 }, { sparse: true });
 internalCampiagnModel.index({ startDate: 1 });
 internalCampiagnModel.index({ endDate: 1 });
 

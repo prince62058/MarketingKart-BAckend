@@ -7,12 +7,18 @@ const {
   updateAdvertisement,
   getEstimates,
 } = require("../controllers/advertisementController");
-const { authUser } = require("../middlewares/authMidd");
+const { authUser, adminOnly } = require("../middlewares/authMidd");
+const { requirePermission } = require("../middlewares/adminPermission");
 const { advertisementMid } = require("../middlewares/advertisementMidd");
 const { upload } = require("../middlewares/multer");
 const asyncHandler = require("../utils/asyncHandler");
 
 const router = express.Router();
+
+// Ad objectives decide what every campaign and package is built on, so only the admin panel's
+// Advertisement page (staff with ADVERTISEMENT) may create, change or remove them. The checks run
+// before multer so a refused request never uploads a file.
+const manageAds = [...adminOnly, requirePermission("ADVERTISEMENT")];
 
 router.get(
   "/advertisement/getSingleAdvertisment/:advertisementId",
@@ -27,20 +33,20 @@ router.get(
 );
 router.post(
   "/advertisement/createAdvertisment",
-  asyncHandler(authUser),
+  ...manageAds,
   upload.single("image"),
   asyncHandler(createAdvertisement)
 );
 router.put(
   "/advertisement/updateAdvertisment/:advertisementId",
-  asyncHandler(authUser),
+  ...manageAds,
   asyncHandler(advertisementMid),
   upload.single("image"),
   asyncHandler(updateAdvertisement)
 );
 router.put(
   "/advertisement/disableAdvertisment/:advertisementId",
-  asyncHandler(authUser),
+  ...manageAds,
   asyncHandler(advertisementMid),
   asyncHandler(disableAdvertisement)
 );
@@ -53,7 +59,7 @@ router.get(
 
 router.delete(
   "/advertisement/deleteAdvertisment/:advertisementId",
-  asyncHandler(authUser),
+  ...manageAds,
   asyncHandler(advertisementMid),
   asyncHandler(require("../controllers/advertisementController").deleteAdvertisement)
 );

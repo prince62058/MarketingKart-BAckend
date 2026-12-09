@@ -76,9 +76,15 @@ function present(studio, config = settings.peek()) {
   const projects = [...studio.projects]
     .map(project => presentProject(project))
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
+  const plan = logic.effectivePlan(studio);
+  // Looked up in every plan, hidden ones too: a subscriber keeps their plan's name after the
+  // admin stops selling it, even though `plans` below lists only what is on sale.
+  const planDoc = (config.plans || []).find(item => item.id === plan);
   return {
     credits: studio.credits,
-    plan: logic.effectivePlan(studio),
+    plan,
+    // Same fallback as the billing screen's planName, so both endpoints name the plan alike.
+    planName: (planDoc && planDoc.name) || (plan === "free" ? "Free" : plan),
     planRenewsAt: studio.planRenewsAt || null,
     goal: studio.goal,
     enabled: config.enabled,
@@ -88,7 +94,7 @@ function present(studio, config = settings.peek()) {
     avatarCosts: { photo: config.photoAvatarCost, video: config.videoAvatarCost },
     projects,
     avatars: studio.avatars.map(presentAvatar),
-    plans: config.plans.filter(plan => plan.active !== false),
+    plans: config.plans.filter(item => item.active !== false),
     packs: config.packs.filter(pack => pack.active !== false),
   };
 }
@@ -1072,6 +1078,44 @@ async function handleRazorpayWebhook({ rawBody, signature }) {
   }
 }
 
+// For the admin: an order the customer paid for can stay "Awaiting payment" when the app died
+// after checkout and the webhook never arrived. Razorpay is asked which payments the order has,
+// and a successful one goes through the same settle path as the app and the webhook, which
+// re-checks it and grants at most once.
+async function recheckRazorpayOrder(studioId, orderId) {
+  const studio = mongoose.isValidObjectId(studioId) ? await Studio.findById(studioId) : null;
+  if (!studio) throw httpError(404, "Studio not found");
+  const key = String(orderId || "");
+  const order = key && studio.orders.find(item => item.id === key || item.razorpayOrderId === key);
+  if (!order) throw httpError(404, "Order not found");
+  if (order.status !== "pending_payment") {
+    throw httpError(409, `This order is ${String(order.status).replace(/_/g, " ")}, not awaiting payment.`);
+  }
+  if (order.method !== "razorpay" || !order.razorpayOrderId) {
+    throw httpError(400, "Only orders paid online through Razorpay can be checked again.");
+  }
+
+  // Newest attempt first; Razorpay does not promise an order for this list.
+  const attempts = (await payments.fetchOrderPayments(order.razorpayOrderId))
+    .filter(item => item && item.id)
+    .sort((a, b) => (Number(b.created_at) || 0) - (Number(a.created_at) || 0));
+  const paid =
+    attempts.find(item => item.status === "captured" && !item.amount_refunded) ||
+    attempts.find(item => item.status === "authorized");
+  if (!paid) {
+    const last = attempts[0];
+    const state = last && (last.amount_refunded ? "refunded" : last.status);
+    return {
+      settled: false,
+      reason: last
+        ? `Razorpay has no successful payment for this order. The last attempt is ${state}${last.error_description ? `: ${last.error_description}` : ""}.`
+        : "Razorpay has no payment for this order yet.",
+    };
+  }
+  await settleRazorpayOrder(studio, order, paid.id);
+  return { settled: true, paymentId: paid.id };
+}
+
 // ---- Paying from the MarketingKart wallet ----
 
 // Debits the wallet at most once per order. The debit and its marker are one update, so a retry
@@ -1172,16 +1216,23 @@ async function settleOrders(studio) {
   return results.some(Boolean);
 }
 
+// Sending the form again updates the contact details and the request date. The admin's note and
+// last change are kept, and a request the admin already approved stays approved; any other
+// request goes back to "requested" so it is looked at again.
 async function requestEnterprise(userId, businessId, input) {
   const studio = await loadStudio(userId, businessId);
-  studio.enterprise = {
+  const status = studio.enterprise && studio.enterprise.status === "approved" ? "approved" : "requested";
+  const request = {
     name: String(input.name || "").slice(0, 80),
     phone: String(input.phone || "").slice(0, 20),
     company: String(input.company || "").slice(0, 80),
-    status: "requested",
+    status,
+    requestedAt: new Date(),
   };
+  for (const [key, value] of Object.entries(request)) studio.set(`enterprise.${key}`, value);
   await studio.save();
-  return { request: studio.enterprise };
+  // The admin's note is for staff, so it is not sent back to the customer.
+  return { request };
 }
 
 // ---------------------------------------------------------------------------
@@ -1232,6 +1283,7 @@ module.exports = {
   confirmPayment,
   payWithWallet,
   handleRazorpayWebhook,
+  recheckRazorpayOrder,
   requestEnterprise,
   providerStatus,
 };

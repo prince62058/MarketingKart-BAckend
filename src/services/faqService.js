@@ -16,7 +16,16 @@ exports.countFaqs = async (query = {}) => {
 };
 
 exports.updateFaq = async (id, data) => {
-  return await faqModel.findByIdAndUpdate(id, data, { new: true }).exec();
+  // The panel's blank "Select Category / Type" option sends "": keep the saved type instead of storing
+  // a value outside the list, and let the schema refuse any other unknown type.
+  const update = { ...data };
+  if (update.type === "" || update.type === null) delete update.type;
+  try {
+    return await faqModel.findByIdAndUpdate(id, update, { new: true, runValidators: true }).exec();
+  } catch (error) {
+    if (error?.name === "ValidationError" || error?.name === "CastError") error.status = 400;
+    throw error;
+  }
 };
 
 exports.disableFaq = async (getFaqById) => {

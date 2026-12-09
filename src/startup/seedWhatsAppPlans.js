@@ -29,21 +29,6 @@ async function seedWhatsAppPlansIfEmpty() {
     if (created > 0) {
       console.log(`✅ Added ${created} WhatsApp plan(s) with message credits.`);
     }
-
-    // The older plans had a price and no included messages, so they undercut the catalog.
-    const retired = await WhatsAppPlan.updateMany(
-      {
-        disable: false,
-        code: { $nin: CATALOG.map((plan) => plan.code) },
-        marketingCredits: { $in: [0, null] },
-        utilityCredits: { $in: [0, null] },
-        authenticationCredits: { $in: [0, null] },
-      },
-      { $set: { disable: true } }
-    );
-    if (retired.modifiedCount > 0) {
-      console.log(`✅ Retired ${retired.modifiedCount} WhatsApp plan(s) that included no messages.`);
-    }
   } catch (error) {
     console.error("❌ Failed to seed WhatsApp marketing plans:", error.message);
   }

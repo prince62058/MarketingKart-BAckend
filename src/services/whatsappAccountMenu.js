@@ -29,13 +29,16 @@ function clip(value, max) {
 
 function normalizeItem(input, fallback) {
   const title = clip(input?.title, 80) || fallback.title;
-  const subtitle = clip(input?.subtitle, 140);
+  // A blank subtitle the admin typed stays blank; only a missing one takes the default line.
+  const subtitle = typeof input?.subtitle === "string"
+    ? clip(input.subtitle, 140)
+    : clip(input?.subtitle, 140) || fallback.subtitle;
   const sortOrder = Number(input?.sortOrder);
   return {
     key: fallback.key,
     action: fallback.action,
     title,
-    subtitle: subtitle || fallback.subtitle,
+    subtitle,
     sortOrder: Number.isFinite(sortOrder) ? sortOrder : fallback.sortOrder,
     hidden: input?.hidden === undefined ? Boolean(fallback.hidden) : Boolean(input.hidden),
   };

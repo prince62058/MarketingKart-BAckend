@@ -3,7 +3,7 @@ const asyncHandler = require("../utils/asyncHandler");
 const { adminOnly } = require("../middlewares/authMidd");
 const { requirePermission } = require("../middlewares/adminPermission");
 const { uploadReelMedia } = require("../middlewares/multer");
-const { listReelSamples, saveReelSample } = require("../controllers/reelSampleController");
+const { listReelSamples, saveReelSample, clearReelSample } = require("../controllers/reelSampleController");
 
 const router = express.Router();
 
@@ -15,5 +15,6 @@ router.put(
   uploadReelMedia.fields([{ name: "video", maxCount: 1 }, { name: "thumbnail", maxCount: 1 }]),
   asyncHandler(saveReelSample)
 );
+router.delete("/reel-samples/:kind/:slot", ...adminOnly, requirePermission("REELS"), asyncHandler(clearReelSample));
 
 module.exports = router;

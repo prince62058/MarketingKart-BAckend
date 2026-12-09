@@ -42,6 +42,10 @@ function methodOfLedger(row) {
  * What a main-ledger row was for. Rows written from now on and rows written long ago are read the same
  * way, from what they carry: the ad it paid for, the AI video order id, the WhatsApp wallet, or the
  * Razorpay payment an ad was later created with (`fundedIds`).
+ *
+ * A credit that carries an ad is the wallet refund of that ad (rejected by the admin, or Meta would not
+ * build it). It is labelled as a refund and flagged `refund: true`; it still counts in the Meta Ads totals
+ * the way it always has.
  */
 function classifyLedger(row, fundedIds) {
   const id = String(row.transactionId || "");
@@ -54,6 +58,11 @@ function classifyLedger(row, fundedIds) {
   }
   if (/^aivideo_/i.test(id) || /^AI video\b/i.test(description)) {
     return { service: "AI_VIDEO", direction, method: "Wallet", kind: "AI video purchase from wallet" };
+  }
+  // A verified Razorpay payment (`pay_`) is money paid in, never a refund, even if the caller attached an ad to it.
+  const adRefund = direction === "IN" && !/^pay_/i.test(id) && Boolean(row.adsId || /^admin_rejection_/i.test(id) || /^admin_rejection_/i.test(description));
+  if (adRefund) {
+    return { service: "META_ADS", direction, method: "Wallet", kind: "Ad refund to wallet", refund: true };
   }
   if (row.adsId || row.adsType) {
     return { service: "META_ADS", direction, method: "Wallet", kind: "Ad spend" };
@@ -70,10 +79,28 @@ function classifyLedger(row, fundedIds) {
   return { service: "OTHER", direction, method, kind: /order purchase/i.test(description) ? "Order purchase" : "Wallet debit" };
 }
 
+// PLAN_PURCHASE covers every wallet charge for a WhatsApp product: message plans (`wa_plan_<time>`),
+// chatbot plans (`wa_chatbot_<time>`, `Chatbot plan purchased: <title>`) and the per-reply charge once a
+// chatbot plan's replies run out (`wa_bot_<time>`). A message plan's title is the admin's free text, so
+// only the id and the start of the description decide.
+function whatsAppPlanKind(row) {
+  const id = String(row.transactionId || "");
+  if (/^wa_bot_/i.test(id)) return "Chatbot reply charge";
+  if (/^wa_chatbot_/i.test(id) || /^Chatbot plan purchased\b/i.test(String(row.description || ""))) return "Chatbot plan purchase";
+  return "WhatsApp plan purchase";
+}
+
+// ADMIN covers both ways an admin moves money on the WhatsApp wallet, and a plan the admin gave for free
+// (`wa_admin_plan_<time>`, ₹0, carries the plan).
+function whatsAppAdminKind(row, direction) {
+  if (row.planId || /^wa_admin_plan_/i.test(String(row.transactionId || ""))) return "WhatsApp plan given by admin";
+  return direction === "IN" ? "Admin credit to WhatsApp wallet" : "Admin debit from WhatsApp wallet";
+}
+
 function classifyWhatsApp(row) {
   const direction = row.type === "CREDIT" ? "IN" : "OUT";
-  if (row.mode === "PLAN_PURCHASE") return { service: "WHATSAPP", direction, method: "Wallet", kind: "WhatsApp plan purchase" };
-  if (row.mode === "ADMIN") return { service: "WHATSAPP", direction, method: "Admin", kind: "Admin credit to WhatsApp wallet" };
+  if (row.mode === "PLAN_PURCHASE") return { service: "WHATSAPP", direction, method: "Wallet", kind: whatsAppPlanKind(row) };
+  if (row.mode === "ADMIN") return { service: "WHATSAPP", direction, method: "Admin", kind: whatsAppAdminKind(row, direction) };
   return { service: "WHATSAPP", direction, method: "Razorpay", kind: "WhatsApp wallet recharge" };
 }
 
@@ -86,12 +113,19 @@ function classifyAiVideoOrder(order) {
   };
 }
 
+// The admin picks Indian calendar days, so a day starts and ends at midnight in India, not in UTC.
+// India is UTC+05:30 all year; parseDay reads a day with that same fixed offset.
+const IST_OFFSET_MS = (5 * 60 + 30) * 60 * 1000;
+
+// The YYYY-MM-DD day in India that a moment falls on.
+const istDay = date => new Date(date.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10);
+
 function parseDay(value, label, endOfDay) {
   if (value === undefined || value === "") return null;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(String(value))) throw httpError(400, `${label} must be a date like 2026-11-04.`);
-  const date = new Date(`${value}T${endOfDay ? "23:59:59.999" : "00:00:00.000"}Z`);
-  // "2026-02-30" parses as 2 March, so the date has to come back out the way it went in.
-  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) throw httpError(400, `${label} is not a real date.`);
+  const date = new Date(`${value}T${endOfDay ? "23:59:59.999" : "00:00:00.000"}+05:30`);
+  // "2026-02-30" parses as 1 or 2 March, so the date has to come back out the way it went in.
+  if (Number.isNaN(date.getTime()) || istDay(date) !== value) throw httpError(400, `${label} is not a real date.`);
   return date;
 }
 
@@ -103,10 +137,22 @@ function dateRange({ from, to }, now = new Date()) {
   return { start, end };
 }
 
+// A phone can be typed with spaces, dashes, brackets or a +91 / 0 in front. Mobiles are stored as the bare
+// 10-digit number, so only the digits count, and of a longer run only the last 10 (the number itself).
+// A search with letters in it (a name, an e-mail, a payment id) is never read as a phone.
+const PHONE_LIKE = /^\+?[\d\s().-]+$/;
+
+function phoneDigits(search) {
+  if (!PHONE_LIKE.test(search)) return "";
+  const digits = search.replace(/\D/g, "");
+  return digits.length > 10 ? digits.slice(-10) : digits;
+}
+
 async function matchingUserIds(search) {
   const rx = new RegExp(escapeRegex(search), "i");
   const or = [{ name: rx }, { email: rx }];
-  if (/^\d{3,10}$/.test(search)) or.push({ $expr: { $regexMatch: { input: { $toString: "$mobile" }, regex: escapeRegex(search) } } });
+  const phone = phoneDigits(search);
+  if (phone.length >= 3) or.push({ $expr: { $regexMatch: { input: { $toString: "$mobile" }, regex: escapeRegex(phone) } } });
   return (await User.find({ $or: or }).select("_id").limit(500).lean()).map(user => user._id);
 }
 
@@ -252,7 +298,7 @@ async function report(query = {}, now = new Date()) {
   const businessById = new Map(businesses.map(business => [String(business._id), business.businessName]));
 
   return {
-    range: { from: start.toISOString().slice(0, 10), to: end.toISOString().slice(0, 10) },
+    range: { from: istDay(start), to: istDay(end) },
     truncated: sources.some(source => source.truncated),
     page,
     limit,
@@ -267,6 +313,7 @@ async function report(query = {}, now = new Date()) {
         service: row.service,
         serviceLabel: SERVICES[row.service],
         kind: row.kind,
+        refund: row.refund === true,
         direction: row.direction,
         method: row.method,
         amount: row.amount,

@@ -13,6 +13,28 @@ const mongoose = require("mongoose");
 const refuse = (res, message) =>
   res.status(statusCodes["Bad Request"]).json(responseBuilder(apiResponseStatusCode[400], message));
 
+const STATUS_PROBLEM = "Package status must be on or off.";
+
+// The on/off state the admin asked for. `disable` wins over `on`; both accept a boolean,
+// "true"/"false" or 1/0. Resolves to true (off), false (on), undefined when neither was
+// sent, or null when a value was sent that is not a yes/no.
+function requestedDisable(body) {
+  const readFlag = value => {
+    if (value === undefined || value === null || value === "") return undefined;
+    if (value === true || value === 1) return true;
+    if (value === false || value === 0) return false;
+    const text = String(value).trim().toLowerCase();
+    if (text === "true" || text === "1") return true;
+    if (text === "false" || text === "0") return false;
+    return null;
+  };
+  const disable = readFlag(body?.disable);
+  if (disable !== undefined) return disable;
+  const on = readFlag(body?.on);
+  if (on === undefined || on === null) return on;
+  return !on;
+}
+
 // Checks what the admin form sent. With `partial` only the fields present are checked (an edit).
 // Resolves to an error message, or null when the input is fine.
 async function resolveAdvertisementTypeId(body) {
@@ -52,6 +74,7 @@ async function planInputProblem(body, { partial }) {
     if (!/^[0-9a-f]{24}$/i.test(id) || !mongoose.isValidObjectId(id)) return "Choose which ad objective this package is for.";
     if (!(await advertisementModel.exists({ _id: id }))) return "That ad objective does not exist.";
   }
+  if (requestedDisable(body) === null) return STATUS_PROBLEM;
   return null;
 }
 //  Create
@@ -172,7 +195,7 @@ exports.createPlan = async (req, res) => {
     views: views ? String(views) : "N/A",
     reach: reach ? String(reach) : "N/A",
     leads: leads ? String(leads) : "N/A",
-    disable: req.body.on === false || req.body.on === "false" || req.body.disable === true,
+    disable: requestedDisable(req.body) === true,
   });
   const saved = await planModel.findById(createData._id).populate("advertisementTypeId");
   res
@@ -222,7 +245,7 @@ exports.updatePlan = async (req, res) => {
       ? Number(facebookBudget)
       : Math.round(nextDaily / 2);
 
-  const updateData = await planService.updatePlan(planData?._id, {
+  const changes = {
     advertisementTypeId,
     title,
     price,
@@ -235,7 +258,12 @@ exports.updatePlan = async (req, res) => {
     views,
     reach,
     leads,
-  });
+  };
+  // The Edit modal sends its Status toggle as `on` (older callers may send `disable`).
+  const disable = requestedDisable(req.body);
+  if (typeof disable === "boolean") changes.disable = disable;
+
+  const updateData = await planService.updatePlan(planData?._id, changes);
   res
     .status(statusCodes.OK)
     .json(
@@ -312,7 +340,10 @@ exports.getSinglePlan = async (req, res) => {
 //  disable
 
 exports.disablePlan = async (req, res) => {
-  const updateDisable = await planService.disablePlan(req.plan);
+  // Set the state the admin asked for; with neither `disable` nor `on` sent, flip it (old callers).
+  const disable = requestedDisable(req.body);
+  if (disable === null) return refuse(res, STATUS_PROBLEM);
+  const updateDisable = await planService.disablePlan(req.plan, disable);
   res
     .status(statusCodes.OK)
     .json(

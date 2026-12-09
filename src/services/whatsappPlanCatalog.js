@@ -118,24 +118,50 @@ function whole(value) {
   return n > 0 ? n : 0;
 }
 
-function metaCostPaise(plan) {
-  const points = Object.entries(META_POINTS).reduce(
+// The price-editor category each plan credit is spent on.
+const CREDIT_CATEGORY = {
+  marketingCredits: "MARKETING",
+  utilityCredits: "UTILITY",
+  authenticationCredits: "AUTHENTICATION",
+  serviceCredits: "SERVICE",
+};
+
+// Thrown for a plan the admin has to change, so the API can answer 400.
+function planError(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+// Points per message for each credit field. Meta paise from the price editor
+// ({ MARKETING: 86, ... }) win; a category without a saved price keeps META_POINTS.
+function metaPoints(rates) {
+  return Object.fromEntries(
+    Object.entries(META_POINTS).map(([field, points]) => {
+      const paise = rates ? rates[CREDIT_CATEGORY[field]] : undefined;
+      return [field, typeof paise === "number" && Number.isFinite(paise) && paise >= 0 ? Math.round(paise * 100) : points];
+    })
+  );
+}
+
+function metaCostPaise(plan, rates) {
+  const points = Object.entries(metaPoints(rates)).reduce(
     (sum, [field, rate]) => sum + whole(plan[field]) * rate,
     0
   );
   return Math.round(points / 100);
 }
 
-function assertPlanEarns(plan) {
+function assertPlanEarns(plan, rates) {
   const pricePaise = Math.round(Number(plan.price) * 100);
   if (!Number.isFinite(pricePaise) || pricePaise < 100) {
-    throw new Error("A WhatsApp plan needs a price of at least ₹1.");
+    throw planError("A WhatsApp plan needs a price of at least ₹1.");
   }
-  const costPaise = metaCostPaise(plan);
+  const costPaise = metaCostPaise(plan, rates);
   const margin = (pricePaise - costPaise) / pricePaise;
   if (margin < MIN_MARGIN) {
     const keep = ((pricePaise - costPaise) / 100).toFixed(2);
-    throw new Error(
+    throw planError(
       `This plan keeps ₹${keep} after Meta's cost of the included messages. Raise the price or lower the credits so at least 20% remains.`
     );
   }
@@ -153,7 +179,7 @@ function cycleQuote(plan, cycle) {
   const total = Math.round(Number(plan.price) * spec.months * spec.payFactor);
   const costPaise = metaCostPaise(plan) * spec.months;
   if (total * 100 <= costPaise) {
-    throw new Error("That billing period is below Meta's cost. Use a monthly plan.");
+    throw planError("That billing period is below Meta's cost. Use a monthly plan.");
   }
   return {
     cycle: key,

@@ -20,11 +20,12 @@ exports.updatePlan = async (id, data) => {
   return await planModel.findByIdAndUpdate(id, data, { new: true }).exec();
 };
 
-exports.disablePlan = async (getPlanById) => {
+// `disable` is the state to set; leave it out to flip the current state.
+exports.disablePlan = async (getPlanById, disable) => {
   return await planModel
     .findByIdAndUpdate(
       getPlanById?._id,
-      { disable: !getPlanById.disable },
+      { disable: typeof disable === "boolean" ? disable : !getPlanById.disable },
       { new: true }
     )
     .exec();

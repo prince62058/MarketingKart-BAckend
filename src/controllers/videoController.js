@@ -1,6 +1,49 @@
 const videoModel = require("../models/videoModel");
 const commpanyModel = require("../models/commpanyModel");
 const {deleteFileFromObjectStorage} = require('../middlewares/multer')
+const { keyFromUrl, objectKey } = require("../utils/spacesClient");
+
+// Tutorial entries mostly hold links an admin pastes in: YouTube, other sites, or files that belong to
+// other features in our own bucket. Removing an entry deletes a stored file only when its URL is on our
+// own Spaces CDN or bucket host and inside the tutorial-video upload folder; anything else is left alone.
+const TUTORIAL_UPLOAD_FOLDER = "TUTORIAL_VIDEO";
+
+const hostOf = (base) => {
+  try {
+    return base ? new URL(/^[a-z]+:\/\//i.test(base) ? base : `https://${base}`).host.toLowerCase() : null;
+  } catch (_) {
+    return null;
+  }
+};
+
+const ownTutorialFileKey = (url) => {
+  if (!url || typeof url !== "string") return null;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch (_) {
+    return null; // a bare key or any other text is not a link to our bucket
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  const host = parsed.host.toLowerCase();
+  const bucket = process.env.DO_SPACES_BUCKET;
+  const onCdn = host === hostOf(process.env.DO_SPACES_CDN_URL);
+  const onBucket = Boolean(bucket) && host === hostOf(process.env.DO_SPACES_ENDPOINT) && parsed.pathname.startsWith(`/${bucket}/`);
+  if (!onCdn && !onBucket) return null;
+
+  let key;
+  try {
+    key = keyFromUrl(url);
+  } catch (_) {
+    return null; // a malformed %-escape in a pasted link
+  }
+  // The key an upload into the tutorial folder gets, minus the placeholder file name.
+  const prefix = objectKey(TUTORIAL_UPLOAD_FOLDER, "x").slice(0, -1);
+  if (!key || !key.startsWith(prefix)) return null;
+  if (key.split("/").some((part) => part === "" || part === "." || part === "..")) return null;
+  return key;
+};
+
 exports.createVideo = async (req, res) => {
   try {
     const title = req.body?.title || null;
@@ -65,8 +108,9 @@ exports.deleteVideo = async (req, res) => {
         return res.status(400).send({success:false,message:"please provide valid videoId"})
     }
     if(data){
-      await  deleteFileFromObjectStorage(data?.videoUrl)
-      await  deleteFileFromObjectStorage(data?.thumbnail)
+      for (const url of [data?.videoUrl, data?.thumbnail]) {
+        if (ownTutorialFileKey(url)) await deleteFileFromObjectStorage(url)
+      }
     }
 
     let companyData = await commpanyModel.findOne().select("guideVideo");

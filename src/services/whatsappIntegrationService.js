@@ -361,6 +361,12 @@ async function processEvent(integration, events, payload) {
       r.wamid = await sendTemplate({ userId: integration.userId, template, to: phone, variables: values, name });
       r.ok = true;
       await Integration.updateOne({ _id: integration._id, "mappings._id": m._id }, { $inc: { "mappings.$.sent": 1, "stats.sent": 1 }, $set: { "mappings.$.lastSentAt": new Date(), "mappings.$.lastError": "" } });
+      // The connection's error clears once none of its active mappings is still failing, so one
+      // mapping that works does not hide another that keeps failing.
+      await Integration.updateOne(
+        { _id: integration._id, $nor: [{ mappings: { $elemMatch: { enabled: true, lastError: { $nin: ["", null] } } } }] },
+        { $set: { "stats.lastError": "" } }
+      ).catch(() => {});
     } catch (error) {
       r.ok = false;
       r.error = error.message;

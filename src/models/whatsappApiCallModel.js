@@ -19,6 +19,8 @@ const whatsappApiCallSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// The super admin overview and its 14-day usage chart read calls by date.
+whatsappApiCallSchema.index({ createdAt: -1 });
 whatsappApiCallSchema.index(
   { keyId: 1, idempotencyKey: 1 },
   { unique: true, partialFilterExpression: { idempotencyKey: { $type: "string" } } }

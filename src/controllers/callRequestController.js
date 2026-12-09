@@ -4,6 +4,24 @@ const businessModel = require("../models/businessModel");
 const cron = require("node-cron");
 const { assignCallToStaff, distributeUnassignedCalls } = require("../services/autoAssignService");
 
+// The panel's date filter sends plain YYYY-MM-DD days, meant as Indian calendar days: a start date
+// counts from that midnight and an end date through its last millisecond. Other values are read as
+// given; one that is not a date is ignored rather than turned into a filter that matches nothing.
+const BARE_DATE = /^\d{4}-\d{2}-\d{2}$/;
+const IST_OFFSET_MS = 330 * 60 * 1000;
+const parseDateBound = (value, endOfDay) => {
+  if (!value) return null;
+  const text = String(value).trim();
+  if (BARE_DATE.test(text)) {
+    const date = new Date(`${text}T${endOfDay ? "23:59:59.999" : "00:00:00"}+05:30`);
+    // Date rolls a day such as 2026-02-31 over into March; only a real calendar day counts.
+    if (Number.isNaN(date.getTime())) return null;
+    return new Date(date.getTime() + IST_OFFSET_MS).toISOString().slice(0, 10) === text ? date : null;
+  }
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? null : date;
+};
+
 exports.createCall = async (req, res) => {
   const { userId } = req.params;
   const { businessId } = req.body || {};
@@ -68,14 +86,17 @@ exports.createCall = async (req, res) => {
 exports.listCallRequest = async (req, res) => {
   const { page = 1, limit = 20, userId, sort = -1, staffId, startDate, endDate, status, search } = req.query;
   const skip = (page - 1) * limit;
+  // Either end of the range may be set on its own.
+  const fromDate = parseDateBound(startDate, false);
+  const toDate = parseDateBound(endDate, true);
   const filter = {
     ...(userId && { userId }),
     ...(staffId && { assignedStaff: staffId }),
     ...(status && { status }),
-    ...(startDate && endDate && {
+    ...((fromDate || toDate) && {
       createdAt: {
-        $gte: new Date(startDate),
-        $lte: new Date(endDate),
+        ...(fromDate && { $gte: fromDate }),
+        ...(toDate && { $lte: toDate }),
       },
     }),
   };
@@ -168,28 +189,35 @@ exports.pushFollowUp = async (req, res) => {
     return res.status(400).json({ message: "scheduledTime is required." });
   }
 
-  const updatedCallRequest = await callRequestModel.findByIdAndUpdate(
-    callId,
-    {
-      $push: {
-        followUps: {
-          scheduledTime,
-          notes,
+  try {
+    const updatedCallRequest = await callRequestModel.findByIdAndUpdate(
+      callId,
+      {
+        $push: {
+          followUps: {
+            scheduledTime,
+            notes,
+          },
         },
       },
-    },
-    { new: true, runValidators: true },
-  );
+      { new: true, runValidators: true },
+    );
 
-  if (!updatedCallRequest) {
-    return res.status(404).json({ message: "Call Request not found." });
+    if (!updatedCallRequest) {
+      return res.status(404).json({ message: "Call Request not found." });
+    }
+
+    res.status(200).json({
+      success: true,
+      message: "Follow-up added successfully.",
+      data: updatedCallRequest,
+    });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: error.message,
+    });
   }
-
-  res.status(200).json({
-    success: true,
-    message: "Follow-up added successfully.",
-    data: updatedCallRequest,
-  });
 };
 
 exports.assignCallRequest = async (req, res) => {

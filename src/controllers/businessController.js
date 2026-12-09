@@ -19,6 +19,7 @@ const internalCampaignModel = require("../models/internalCampiagnModel");
 const { uploadUrlToBucket } = require("../utils/bucketHelper");
 const { AD_KIND, findAdTypeIdByKind } = require("../helpers/adTypeHelper");
 const { canAccessBusiness } = require("../helpers/businessAccess");
+const escapeRegex = require("../helpers/escapeRegex");
 
 exports.createBusiness = async (req, res) => {
   const {
@@ -1150,7 +1151,8 @@ exports.unLinkPage = async (req, res) => {
 };
 
 exports.updateBusinessStatus = async (req, res) => {
-  const { businessId } = req.query;
+  // The admin panel sends businessId in the body; older callers put it in the query.
+  const businessId = req.query.businessId || req.body.businessId;
   const { status } = req.body;
   try {
     const updatedBusiness = await businessModel.findByIdAndUpdate(
@@ -1746,64 +1748,241 @@ exports.repairFacebookPageLink = async (req, res) => {
   }
 };
 
+// Fields an admin needs to tell businesses apart when a lookup matches more than one.
+const FORCE_LINK_CANDIDATE_FIELDS = "_id businessName businessContact whatsappNumber";
+const FORCE_LINK_MAX_CANDIDATES = 20;
+// A business _id as the admin copies it from the panel: exactly 24 hex characters.
+const BUSINESS_ID_PATTERN = /^[a-f\d]{24}$/i;
+const PAGE_ID_PATTERN = /^\d{5,25}$/;
+
+/**
+ * The active businesses a force-link request points at: an explicit businessId, a phone number
+ * (any formatting, with or without 91), or the exact business name. Never a disabled business.
+ * Returns up to FORCE_LINK_MAX_CANDIDATES + 1 so the caller can tell "20" from "more than 20".
+ */
+async function findForceLinkCandidates(businessId, identifier) {
+  const active = { disable: { $ne: true } };
+  if (businessId) {
+    return businessModel.find({ _id: businessId, ...active }).select(FORCE_LINK_CANDIDATE_FIELDS).limit(1).lean();
+  }
+
+  const digits = identifier.replace(/\D/g, "");
+  let filter;
+  if (/^[\d\s()+.-]+$/.test(identifier) && digits.length >= 10) {
+    const d10 = digits.slice(-10);
+    const phones = [Number(d10), Number(`91${d10}`)];
+    filter = { $or: [{ businessContact: { $in: phones } }, { whatsappNumber: { $in: phones } }] };
+  } else {
+    filter = { businessName: { $regex: `^${escapeRegex(identifier, 200)}$`, $options: "i" } };
+  }
+  return businessModel
+    .find({ ...filter, ...active })
+    .select(FORCE_LINK_CANDIDATE_FIELDS)
+    .sort({ createdAt: -1 })
+    .limit(FORCE_LINK_MAX_CANDIDATES + 1)
+    .lean();
+}
+
 exports.forceLinkFacebookPage = async (req, res) => {
   try {
-    const { businessIdentifier, pageName, pageId, metaAccessToken } = req.body;
+    const { businessIdentifier, pageName, metaAccessToken } = req.body;
+    const identifier = businessIdentifier != null ? String(businessIdentifier).trim() : "";
+    // The panel has one "Business Phone or Name" box, so a business ID typed there counts as businessId:
+    // that is how an admin settles an ambiguous phone or name.
+    const businessId =
+      req.body.businessId != null && req.body.businessId !== ""
+        ? String(req.body.businessId).trim()
+        : BUSINESS_ID_PATTERN.test(identifier)
+          ? identifier
+          : "";
+    const requestedPageId = req.body.pageId != null ? String(req.body.pageId).trim() : "";
+    const cleanPageName = pageName != null ? String(pageName).trim() : "";
+    const dryRun = req.body.dryRun === true || req.body.dryRun === "true";
 
-    if (!businessIdentifier || !pageName) {
+    if (!businessId && !identifier) {
       return res.status(400).json({
         success: false,
-        message: "businessIdentifier (phone/name) and pageName are required",
+        message: "businessId or businessIdentifier (phone/name) is required",
       });
     }
-
-    // 1. Find the Business
-    let business;
-    if (/^\d+$/.test(businessIdentifier)) {
-      const phoneNum = parseInt(businessIdentifier);
-      business = await businessModel
-        .findOne({
-          $or: [{ businessContact: phoneNum }, { whatsappNumber: phoneNum }],
-        })
-        .sort({ createdAt: -1 });
-    } else {
-      business = await businessModel
-        .findOne({
-          businessName: new RegExp(businessIdentifier.trim(), "i"),
-        })
-        .sort({ createdAt: -1 });
+    if (businessId && !BUSINESS_ID_PATTERN.test(businessId)) {
+      return res.status(400).json({ success: false, message: "Invalid businessId" });
+    }
+    if (!dryRun) {
+      if (!cleanPageName) {
+        return res.status(400).json({
+          success: false,
+          message: "pageName is required",
+        });
+      }
+      if (requestedPageId && !PAGE_ID_PATTERN.test(requestedPageId)) {
+        return res.status(400).json({
+          success: false,
+          message: "pageId must be the numeric Facebook Page ID",
+        });
+      }
     }
 
-    if (!business) {
+    // 1. Find exactly one active business
+    const matches = await findForceLinkCandidates(businessId, identifier);
+    if (!matches.length) {
       return res.status(404).json({
         success: false,
-        message: `Business not found matching "${businessIdentifier}"`,
+        message: businessId
+          ? "Business not found, or it is disabled"
+          : `No active business found matching "${identifier}". Use a 10-digit phone number or the exact business name.`,
+      });
+    }
+    if (matches.length > 1) {
+      // The panel shows only the message, so it names the businesses and their IDs.
+      const shown = matches.slice(0, FORCE_LINK_MAX_CANDIDATES);
+      const count = matches.length > FORCE_LINK_MAX_CANDIDATES ? `More than ${FORCE_LINK_MAX_CANDIDATES}` : matches.length;
+      const listed = shown
+        .slice(0, 5)
+        .map((m) => `"${m.businessName || "Unnamed"}" (${m._id})`)
+        .join(", ");
+      return res.status(409).json({
+        success: false,
+        message: `${count} businesses match "${identifier}": ${listed}${shown.length > 5 ? ", ..." : ""}. Enter the business ID in place of the phone or name.`,
+        candidates: shown.map((m) => ({
+          _id: m._id,
+          businessName: m.businessName,
+          businessContact: m.businessContact,
+          whatsappNumber: m.whatsappNumber,
+        })),
       });
     }
 
-    // 2. Force Link
+    const business = await businessModel.findById(matches[0]._id);
+    if (!business) {
+      return res.status(404).json({ success: false, message: "Business not found, or it is disabled" });
+    }
+
+    if (dryRun) {
+      return res.status(200).json({
+        success: true,
+        dryRun: true,
+        message: `Matched "${business.businessName}". Nothing was changed.`,
+        data: {
+          businessId: business._id,
+          businessName: business.businessName,
+          businessContact: business.businessContact,
+          whatsappNumber: business.whatsappNumber,
+          pageId: business.pageId,
+          pageName: business.pageName,
+          isFacebookPageLinked: business.isFacebookPageLinked,
+          isPageSubscribe: business.isPageSubscribe,
+        },
+      });
+    }
+
+    // The panel's Page ID box is optional: without one, re-link the Page already on the business.
+    const pageId = requestedPageId || String(business.pageId || "").trim();
+    if (!PAGE_ID_PATTERN.test(pageId)) {
+      return res.status(400).json({
+        success: false,
+        message: `"${business.businessName}" has no Facebook Page ID on record. Enter the Page ID.`,
+      });
+    }
+
+    // 2. The owner's Facebook login: a fresh one from the request (exchanged for a long-lived token)
+    //    or the one already stored on the business.
+    let ownerToken = business.metaAccessToken || null;
+    let newMetaAccessToken = null;
+    if (metaAccessToken) {
+      const exchanged = await handleMetaAccessToken(String(metaAccessToken).trim());
+      if (exchanged.error || !exchanged.token) {
+        return res.status(400).json({
+          success: false,
+          message: "Facebook did not accept this access token. Nothing was changed.",
+          error: exchanged.error?.error || null,
+        });
+      }
+      newMetaAccessToken = exchanged.token;
+      ownerToken = exchanged.token;
+    }
+
+    // 3. A Page token for the new page. The old token belongs to the old page, so it never carries
+    //    over to a different page.
+    const pageChanged = String(business.pageId || "") !== pageId;
+    const resolved = ownerToken ? await resolvePageAccessToken(pageId, ownerToken) : null;
+    const pageAccessToken = resolved?.token || (pageChanged ? null : business.pageAccessToken || null);
+
     const updateData = {
       isFacebookPageLinked: true,
-      pageName: pageName,
-      pageId: pageId || business.pageId,
-      isPageSubscribe: true,
+      pageName: cleanPageName,
+      pageId,
+      pageAccessToken,
+      isPageSubscribe: false,
     };
-
-    if (metaAccessToken) {
-      updateData.metaAccessToken = metaAccessToken;
+    if (pageChanged) {
+      // Business Manager access was granted for the old page.
+      updateData.isBmAccessProvidedToAdminBm = false;
+    }
+    if (newMetaAccessToken) {
+      updateData.metaAccessToken = newMetaAccessToken;
     }
 
     await businessModel.updateOne({ _id: business._id }, { $set: updateData });
+    console.log(
+      `forceLinkFacebookPage: admin ${(req.authUser || req.user)?._id} linked page ${pageId} to business ${business._id}` +
+        (pageChanged ? ` (was ${business.pageId || "none"})` : ""),
+    );
+
+    // 4. Subscribe the page to leads; isPageSubscribe is true only when Meta accepted it.
+    let isPageSubscribe = false;
+    let subscribeWarning = null;
+    if (!pageAccessToken) {
+      subscribeWarning = ownerToken
+        ? "Could not get a Page token from the business's Facebook login (it may have expired or may not manage this Page), so the Page is not receiving leads. Have the owner re-link the Page from the app, or send a metaAccessToken of a Page admin."
+        : "The business has no Facebook login, so the Page is not receiving leads. Have the owner re-link the Page from the app, or send a metaAccessToken of a Page admin.";
+    } else {
+      const subscription = await handlePageSubscription(
+        { _id: business._id, isPageSubscribe: false },
+        pageId,
+        pageAccessToken,
+      );
+      if (subscription.error) {
+        const reason = String(subscription.error.error?.error?.message || subscription.error.message).replace(/\.+$/, "");
+        subscribeWarning = `Facebook refused to send this Page's leads to MarketingKart: ${reason}. Have the owner re-link the Page from the app.`;
+      } else {
+        isPageSubscribe = true;
+      }
+    }
+
+    // Leads are routed by pageId alone, so another business still holding this Page (e.g. one an
+    // earlier fuzzy match linked by mistake) may keep receiving them. Say so; never unlink it here.
+    // The link is already saved, so a failed lookup only drops the warning.
+    const pageAlsoLinkedTo = (
+      await businessModel
+        .find({ pageId, _id: { $ne: business._id } })
+        .select("_id businessName")
+        .limit(5)
+        .lean()
+        .catch(() => [])
+    ).map((b) => ({ _id: b._id, businessName: b.businessName }));
+    const sharedWarning = pageAlsoLinkedTo.length
+      ? `This Page is also linked to ${pageAlsoLinkedTo.map((b) => `"${b.businessName || "Unnamed"}" (${b._id})`).join(", ")}, which may still receive its leads.`
+      : null;
+    const pageLinkWarning = [subscribeWarning, sharedWarning].filter(Boolean).join(" ") || null;
+
+    const linkedMessage = subscribeWarning
+      ? `Facebook Page "${cleanPageName}" linked to "${business.businessName}", but it is not receiving leads yet. ${subscribeWarning}`
+      : `Facebook Page "${cleanPageName}" successfully forced-linked to "${business.businessName}".`;
 
     return res.status(200).json({
       success: true,
-      message: `Facebook Page "${pageName}" successfully forced-linked to "${business.businessName}"`,
+      message: sharedWarning ? `${linkedMessage} ${sharedWarning}` : linkedMessage,
       data: {
         businessId: business._id,
         businessName: business.businessName,
-        pageName,
-        pageId: updateData.pageId,
+        pageName: cleanPageName,
+        pageId,
+        isPageSubscribe,
+        hasPageAccessToken: Boolean(pageAccessToken),
       },
+      ...(pageLinkWarning ? { pageLinkWarning } : {}),
+      ...(pageAlsoLinkedTo.length ? { pageAlsoLinkedTo } : {}),
     });
   } catch (error) {
     console.error("forceLinkFacebookPage Error:", error);

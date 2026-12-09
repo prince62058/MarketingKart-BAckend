@@ -162,6 +162,10 @@ const studioSchema = new mongoose.Schema(
       status: String,
       note: String,
       updatedAt: Date,
+      // When the customer last sent the form. `updatedAt` is the admin's last change.
+      // No default: an upsert with setDefaultsOnInsert would otherwise write a stub `enterprise`
+      // into every new studio.
+      requestedAt: Date,
     },
   },
   { timestamps: true },

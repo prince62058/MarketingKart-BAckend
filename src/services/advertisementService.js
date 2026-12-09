@@ -1,4 +1,6 @@
 const Advertisement = require("../models/advertisementModel");
+const planModel = require("../models/planModel");
+const internalCampaignModel = require("../models/internalCampiagnModel");
 
 // Create a new advertisement
 exports.createAdvertisement = async (advertisementData) => {
@@ -11,10 +13,23 @@ exports.getAllAdvertisements = async (query,skip) => {
 };
 
 
-// Find all advertisements
-exports.getAdvertisementsByType = async (advertisementType) => {
-  return await Advertisement.findOne({ _id: advertisementType?._id });
+// The objective already set up for an ad type, other than excludeId. There is one objective per
+// type: the app picks the objective for a campaign by its advertisementType.
+exports.getAdvertisementsByType = async (advertisementType, excludeId) => {
+  const query = { advertisementType };
+  if (excludeId) query._id = { $ne: excludeId };
+  return await Advertisement.findOne(query);
 };
+
+// How many packages and app campaigns point at an objective.
+exports.countAdvertisementUsage = async (id) => {
+  const [packages, campaigns] = await Promise.all([
+    planModel.countDocuments({ advertisementTypeId: id }),
+    internalCampaignModel.countDocuments({ addTypeId: id }),
+  ]);
+  return { packages, campaigns };
+};
+
 // Update an advertisement by ID
 exports.updateAdvertisement = async (id, updateData) => {
   return await Advertisement.findByIdAndUpdate(id, updateData, { new: true });

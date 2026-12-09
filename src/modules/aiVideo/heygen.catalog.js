@@ -48,6 +48,7 @@ function clearCache() {
 }
 
 // The admin Settings page wins, then the deployment's env var, then the built-in preset.
+// The first id is the look the presenter is meant to use; the rest are its backups.
 async function presetCandidates(presenter) {
   let chosen = "";
   try {
@@ -208,6 +209,7 @@ module.exports = {
   PRESET_LOOKS,
   VOICE_PROFILES,
   LANGUAGE_BY_APP_LANGUAGE,
+  presetCandidates,
   resolvePresenter,
   resolveVoice,
   resolveVoiceDetails,

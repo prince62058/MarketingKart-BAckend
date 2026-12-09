@@ -5,10 +5,12 @@ const { categoryMid } = require("../middlewares/businessCategoryMid");
 const { upload } = require("../middlewares/multer");
 const { authUser, adminOnly } = require("../middlewares/authMidd");
 const asyncHandler = require("../utils/asyncHandler");
+const { requirePermission } = require("../middlewares/adminPermission");
 
 router.post(
   "/category/createCategory",
   ...adminOnly,
+  requirePermission("CATEGORY"),
   upload.single("icon"),
   asyncHandler(controller.createCategory)
 );
@@ -30,6 +32,7 @@ router.get(
 router.put(
   "/category/updateCategory/:categoryId",
   ...adminOnly,
+  requirePermission("CATEGORY"),
   asyncHandler(categoryMid),
   upload.single("icon"),
   asyncHandler(controller.updateCategory)
@@ -37,6 +40,7 @@ router.put(
 router.put(
   "/category/disbaleCategory/:categoryId",
   ...adminOnly,
+  requirePermission("CATEGORY"),
   asyncHandler(categoryMid),
   asyncHandler(controller.disableCategory)
 );

@@ -65,6 +65,12 @@ function capturePayment(paymentId, amountPaise) {
   return call("capture payment", sdk => sdk.payments.capture(paymentId, amountPaise, "INR"));
 }
 
+// Every payment attempt made against one Razorpay order (failed ones included), as a plain list.
+async function fetchOrderPayments(orderId) {
+  const result = await call("fetch order payments", sdk => sdk.orders.fetchPayments(orderId));
+  return Array.isArray(result && result.items) ? result.items : [];
+}
+
 function safeEqualHex(expected, given) {
   if (typeof given !== "string" || given.length !== expected.length) return false;
   return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(given));
@@ -116,6 +122,7 @@ module.exports = {
   publicKeyId,
   createOrder,
   fetchPayment,
+  fetchOrderPayments,
   capturePayment,
   verifySignature,
   webhookConfigured,

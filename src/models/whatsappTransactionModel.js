@@ -12,6 +12,9 @@ const whatsappTransactionModel = new mongoose.Schema(
     planId: { type: objectId, ref: "whatsappPlanModel", default: null },
     previousBalance: { type: Number, default: 0 },
     newBalance: { type: Number, default: 0 },
+    // Set on admin credits: who gave the money and the reason they typed.
+    createdBy: { type: objectId, ref: "userModel", default: null },
+    note: { type: String, default: null },
   },
   { timestamps: true }
 );

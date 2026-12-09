@@ -6,7 +6,9 @@ const isAdminUser = (user) =>
 exports.getFlags = async (req, res) => {
   try {
     const data = await moduleFlags.get({ fresh: false });
-    return res.status(200).json({ success: true, data });
+    // Every signed-in app user can read the flags; only admins see who last changed them.
+    const caller = req.authUser || req.user;
+    return res.status(200).json({ success: true, data: isAdminUser(caller) ? data : moduleFlags.forApp(data) });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -31,7 +33,7 @@ exports.toggleModule = async (req, res) => {
     }
     const key = String(req.params.module || "").trim();
     const current = await moduleFlags.get({ fresh: true });
-    if (!(key in current) || key === "messages") {
+    if (!moduleFlags.MODULES.includes(key)) {
       return res.status(400).json({ success: false, message: "Unknown module" });
     }
     const enabled = req.body?.enabled !== undefined ? Boolean(req.body.enabled) : !current[key];

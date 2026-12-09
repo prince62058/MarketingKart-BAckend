@@ -8,8 +8,41 @@ const WhatsAppSubscription = require("../models/whatsappSubscriptionModel");
 const { sendWalletNotification } = require("../helpers/walletNotificationHelper");
 const { whatsappRechargeInvoice, whatsappPlanInvoice } = require("../services/serviceInvoiceService");
 const planCatalog = require("../services/whatsappPlanCatalog");
+const { normalizeMobileNumber } = require("../utils/mobileValidetionHandler");
 
 const isAdminUser = (user) => user?.userType === "ADMIN" || user?.role === "ADMIN" || user?.userType === "STAFF";
+
+// The admin's reason for a manual credit, kept short for the ledger.
+const adminNote = (value) => (typeof value === "string" && value.trim() ? value.trim().slice(0, 200) : null);
+
+// The admin panel sends its reason as `description`, with "Admin wallet credit" when none was typed.
+const adminCreditNote = (body) =>
+  adminNote(body?.note) || (body?.description !== "Admin wallet credit" ? adminNote(body?.description) : null);
+
+// Meta's price per message in paise by category, as saved in the price editor.
+const metaRates = async () => {
+  const rows = await require("../services/whatsappBillingService").ensureRates();
+  return Object.fromEntries(rows.map((row) => [row.category, row.metaPaise]));
+};
+
+// The plan has to keep its margin at the Meta paise saved in the price editor and at the
+// built-in rates checkout (cycleQuote) still uses, so the admin never saves a plan nobody can buy.
+const assertPlanSellable = async (plan) => {
+  planCatalog.assertPlanEarns(plan, await metaRates());
+  planCatalog.assertPlanEarns(plan);
+};
+
+// A plan the margin rule or the schema refuses is the admin's to fix, not a server fault.
+const planErrorStatus = (error) =>
+  error?.status === 400 || error?.name === "ValidationError" || error?.name === "CastError" ? 400 : 500;
+
+// Whole paise from the price editor. A fraction is refused, never rounded.
+const wholePaise = (value) => {
+  const n = typeof value === "string" ? Number(value.trim()) : value;
+  return typeof n === "number" && Number.isInteger(n) ? n : NaN;
+};
+
+const isBlank = (value) => value === undefined || value === null || (typeof value === "string" && !value.trim());
 
 const getRazorpayClient = () => {
   const keyId = process.env.RAZORPAY_KEY_ID;
@@ -131,15 +164,17 @@ exports.addMoney = async (req, res) => {
     let targetId = userId || req.user._id;
     let user;
 
-    // Clean mobile if formatted (e.g. "+91 6205872519" or "6205872519")
-    const cleanMobile = typeof targetId === 'string'
-      ? targetId.replace(/^\+91/, '').replace(/\D/g, '')
-      : (typeof targetId === 'number' ? String(targetId) : '');
-
-    if (cleanMobile && cleanMobile.length === 10) {
-      user = await User.findOne({ mobile: parseInt(cleanMobile) }).session(session);
-    } else if (mongoose.Types.ObjectId.isValid(targetId)) {
+    // A 24-character id is always an account id, even when it holds ten digits.
+    // A value written like a phone number is tried as a mobile ("+91 62058 72519", "06205872519",
+    // "916205872519"); anything else as an email or exact name, so the digits inside an email
+    // such as "rahul9876543210@gmail.com" never pick another customer's wallet.
+    const isAccountId = mongoose.isValidObjectId(targetId) && String(targetId).length === 24;
+    const phoneLike = typeof targetId === "number" || (typeof targetId === "string" && /^[\d\s+().-]+$/.test(targetId.trim()));
+    const mobile = isAccountId || !phoneLike ? null : normalizeMobileNumber(targetId);
+    if (isAccountId) {
       user = await User.findById(targetId).session(session);
+    } else if (mobile) {
+      user = await User.findOne({ mobile }).session(session);
     } else if (typeof targetId === 'string') {
       user = await User.findOne({
         $or: [
@@ -167,6 +202,9 @@ exports.addMoney = async (req, res) => {
         description: isAdminCredit ? "Admin wallet credit" : `Razorpay wallet recharge (${orderId})`,
         previousBalance: prevBal,
         newBalance: newBal,
+        // Which admin gave a manual credit, and why.
+        createdBy: isAdminCredit ? req.user._id : null,
+        note: isAdminCredit ? adminCreditNote(req.body) : null,
       }],
       { session }
     );
@@ -262,6 +300,8 @@ exports.getTransactions = async (req, res) => {
     const owner = new mongoose.Types.ObjectId(String(query.userId));
     const [data, total, sums] = await Promise.all([
       WhatsAppTransaction.find(query)
+        // Which staff member credited the wallet, and their note, stay with the admins.
+        .select(isAdminUser(req.user) ? null : { createdBy: 0, note: 0 })
         .populate("userId", "name email mobile")
         .populate("planId", "title price")
         .sort({ createdAt: -1 })
@@ -352,11 +392,11 @@ exports.createPlan = async (req, res) => {
     if (!isAdminUser(req.user)) {
       return res.status(403).json({ success: false, message: "Only admins can create plans" });
     }
-    planCatalog.assertPlanEarns(req.body || {});
+    await assertPlanSellable(req.body || {});
     const plan = await WhatsAppPlan.create(req.body);
     return res.status(201).json({ success: true, data: plan });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(planErrorStatus(error)).json({ success: false, message: error.message });
   }
 };
 
@@ -379,12 +419,12 @@ exports.updatePlan = async (req, res) => {
     }
     const current = await WhatsAppPlan.findById(req.params.planId);
     if (!current) return res.status(404).json({ success: false, message: "Plan not found" });
-    planCatalog.assertPlanEarns({ ...current.toObject(), ...req.body });
+    await assertPlanSellable({ ...current.toObject(), ...req.body });
     const plan = await WhatsAppPlan.findByIdAndUpdate(req.params.planId, req.body, { new: true });
     if (!plan) return res.status(404).json({ success: false, message: "Plan not found" });
     return res.status(200).json({ success: true, data: plan });
   } catch (error) {
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(planErrorStatus(error)).json({ success: false, message: error.message });
   }
 };
 
@@ -540,10 +580,17 @@ exports.updatePricing = async (req, res) => {
     await billing.ensureRates();
     const Rate = require("../models/whatsappRateModel");
     const category = String(req.params.category || "").toUpperCase();
-    const sellPaise = Math.round(Number(req.body.sellPaise));
-    const metaPaise = Math.round(Number(req.body.metaPaise));
+    const body = req.body || {};
+    if (isBlank(body.sellPaise) || isBlank(body.metaPaise)) {
+      return res.status(400).json({ success: false, message: "Enter both the Meta price and the selling price in paise." });
+    }
+    const sellPaise = wholePaise(body.sellPaise);
+    const metaPaise = wholePaise(body.metaPaise);
     if (!Number.isInteger(sellPaise) || sellPaise < 1 || !Number.isInteger(metaPaise) || metaPaise < 0) {
       return res.status(400).json({ success: false, message: "Prices must be whole paise." });
+    }
+    if (sellPaise < metaPaise) {
+      return res.status(400).json({ success: false, message: "Selling price is below Meta's cost" });
     }
     const rate = await Rate.findOneAndUpdate(
       { category },

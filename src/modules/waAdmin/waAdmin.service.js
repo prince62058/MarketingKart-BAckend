@@ -23,6 +23,7 @@ const Support = require("../../models/whatsappSupportModel");
 const ChatbotSub = require("../../models/whatsappChatbotSubscriptionModel");
 const Control = require("../../models/whatsappControlModel");
 const Audit = require("../../models/whatsappAdminAuditModel");
+const Sheet = require("../../models/whatsappSheetModel");
 const controls = require("../../services/whatsappControls");
 const sendGuard = require("../../services/whatsappSendGuard");
 const axios = require("axios");
@@ -58,6 +59,14 @@ function escapeRegex(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// A phone search keeps only the last 10 digits, so "+91 98765-43210" and "098765 43210" both
+// find 9876543210. phoneRx matches those digits in a stored number with spaces, dashes or +.
+const digitsOf = (text) => String(text || "").replace(/\D/g, "").slice(-10);
+const phoneRx = (digits) => new RegExp(digits.split("").join("\\D*"));
+const isHexId = (text) => /^[a-f\d]{24}$/i.test(String(text || ""));
+// Case-insensitive A–Z for name sorts.
+const NAME_COLLATION = { locale: "en", strength: 2 };
+
 const rupees = (paise) => Number(((paise || 0) / 100).toFixed(2));
 const round2 = (n) => Number(Number(n || 0).toFixed(2));
 
@@ -66,15 +75,47 @@ function personOf(user) {
   return { id: String(user._id), name: user.name || null, mobile: user.mobile ?? null, email: user.email || null, disabled: Boolean(user.disable) };
 }
 
+// Charts count calendar days in India, the same days the panel shows.
+const IST_TZ = "Asia/Kolkata";
+const IST_MS = 330 * 60 * 1000;
+const istDay = (field = "$createdAt") => ({ $dateToString: { format: "%Y-%m-%d", date: field, timezone: IST_TZ } });
+
 function dayKey(date) {
-  return new Date(date).toISOString().slice(0, 10);
+  return new Date(new Date(date).getTime() + IST_MS).toISOString().slice(0, 10);
 }
 
 function lastDays(n) {
   const out = [];
-  const today = new Date();
-  for (let i = n - 1; i >= 0; i -= 1) out.push(dayKey(new Date(today.getTime() - i * DAY)));
+  const today = Date.now();
+  for (let i = n - 1; i >= 0; i -= 1) out.push(dayKey(today - i * DAY));
   return out;
+}
+
+// Midnight in India at the start of an n-day chart (today and the n - 1 days before it).
+const chartStart = (n = 14) => sendGuard.dayStart(Date.now() - (n - 1) * DAY);
+
+// The User conditions a free-text search matches: name, email, login mobile (any format) or user id.
+function userSearch(q) {
+  const rx = new RegExp(escapeRegex(q), "i");
+  const digits = digitsOf(q);
+  const or = [{ name: rx }, { email: rx }];
+  if (digits.length >= 4) or.push({ $expr: { $regexMatch: { input: { $toString: "$mobile" }, regex: digits } } });
+  if (isHexId(q)) or.push({ _id: new mongoose.Types.ObjectId(String(q)) });
+  return or;
+}
+
+// Customers whose WhatsApp number contains the searched digits.
+async function userIdsByNumber(q) {
+  const digits = digitsOf(q);
+  return digits.length >= 4 ? Account.distinct("userId", { phoneNumber: phoneRx(digits) }) : [];
+}
+
+// User ids a search names, optionally only among `within`.
+async function searchUserIds(q, within) {
+  const filter = { $or: userSearch(q) };
+  if (within) filter._id = { $in: within };
+  const [users, byNumber] = await Promise.all([User.distinct("_id", filter), userIdsByNumber(q)]);
+  return [...users, ...byNumber];
 }
 
 async function record(admin, action, userId, details = {}) {
@@ -85,6 +126,8 @@ async function record(admin, action, userId, details = {}) {
     userId: userId || null,
     details,
   });
+  // A wallet credit, a plan or a control can make someone a customer: the next list recounts.
+  customerIdCache.at = 0;
 }
 
 // userId → account (one WABA per customer), and phoneNumberId → userId.
@@ -98,38 +141,70 @@ async function userIdsByPhoneNumberIds(ids) {
   return new Map(rows.map((a) => [a.phoneNumberId, a]));
 }
 
+// Who sent a message: the owner of its campaign, the customer whose API key sent it, else the
+// customer the number belongs to now. The first two still work after a number is disconnected
+// (its account is deleted) and for campaign messages saved without a phoneNumberId.
+// altCampaignId / altUserId are weaker hints from a grouped row, used only when nothing else names an owner.
+async function senders(rows) {
+  const byPn = await userIdsByPhoneNumberIds([...new Set(rows.map((r) => r.phoneNumberId))]);
+  const campaignIds = [...new Set(rows.flatMap((r) => [r.campaignId, r.altCampaignId]).filter(Boolean).map(String))];
+  const campaigns = campaignIds.length ? await Campaign.find({ _id: { $in: campaignIds } }).select("createdBy").lean() : [];
+  const campaignOwner = new Map(campaigns.filter((c) => c.createdBy).map((c) => [String(c._id), c.createdBy]));
+  const ownerOf = (r) => campaignOwner.get(String(r.campaignId)) || r.billUserId || byPn.get(r.phoneNumberId)?.userId
+    || campaignOwner.get(String(r.altCampaignId)) || r.altUserId || null;
+  const ids = [...new Set(rows.map(ownerOf).filter(Boolean).map(String))];
+  const users = new Map((ids.length ? await User.find({ _id: { $in: ids } }).select("name mobile email disable").lean() : []).map((u) => [String(u._id), u]));
+  return (r) => {
+    const owner = ownerOf(r);
+    const a = byPn.get(r.phoneNumberId);
+    return {
+      userId: owner ? String(owner) : null, user: owner ? personOf(users.get(String(owner))) : null,
+      phoneNumber: a?.phoneNumber || null, verifiedName: a?.verifiedName || null, phoneNumberId: r.phoneNumberId || null,
+    };
+  };
+}
+
 /* ------------------------------------------------------------------ Overview */
 async function overview() {
   const now = Date.now();
   const since30 = new Date(now - 30 * DAY);
-  const since14 = new Date(now - 13 * DAY);
-  since14.setUTCHours(0, 0, 0, 0);
+  const since14 = chartStart(14);
   const since1 = new Date(now - DAY);
 
   const [
     accounts, quality, perDay, last24, topSenders, failures, topups, planSales, messageSpend,
     walletHeld, activeSubs, campaigns, templatesPending, supportOpen, integrationErrors,
-    activeKeys, apiCalls24, suspended, customised, contacts,
+    activeKeys, apiCalls24, suspended, customised, contacts, numberBlocked,
   ] = await Promise.all([
     Account.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
     Account.aggregate([{ $match: { status: "CONNECTED" } }, { $group: { _id: { $ifNull: ["$qualityRating", "UNKNOWN"] }, count: { $sum: 1 } } }]),
     Message.aggregate([
       { $match: { createdAt: { $gte: since14 } } },
-      { $group: { _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, direction: "$direction", status: "$status" }, count: { $sum: 1 } } },
+      { $group: { _id: { day: istDay(), direction: "$direction", status: "$status" }, count: { $sum: 1 } } },
     ]),
     Message.aggregate([
       { $match: { createdAt: { $gte: since1 } } },
       { $group: { _id: { direction: "$direction", status: "$status" }, count: { $sum: 1 } } },
     ]),
+    // Per number; campaign messages saved without a phoneNumberId are grouped per campaign so
+    // they can be credited to the campaign's owner. Rows are merged per customer below.
     Message.aggregate([
       { $match: { createdAt: { $gte: since30 }, direction: "OUTBOUND" } },
-      { $group: { _id: "$phoneNumberId", sent: { $sum: 1 }, failed: { $sum: { $cond: [{ $eq: ["$status", "FAILED"] }, 1, 0] } } } },
-      { $sort: { sent: -1 } }, { $limit: 8 },
+      {
+        $group: {
+          _id: { pn: { $ifNull: ["$phoneNumberId", null] }, campaignId: { $cond: [{ $ifNull: ["$phoneNumberId", false] }, null, { $ifNull: ["$campaignId", null] }] } },
+          sent: { $sum: 1 }, failed: { $sum: { $cond: [{ $eq: ["$status", "FAILED"] }, 1, 0] } },
+          campaignId: { $max: "$campaignId" }, billUserId: { $max: "$billUserId" },
+        },
+      },
+      { $sort: { sent: -1 } }, { $limit: 500 },
     ]),
+    // createdAt alone, so the { status, createdAt } index gives the 8 newest without sorting every failure.
     Message.find({ status: "FAILED", direction: "OUTBOUND" }).sort({ createdAt: -1 }).limit(8)
-      .select("phoneNumberId to templateName errorCode errorMessage createdAt source").lean(),
+      .select("phoneNumberId campaignId billUserId to templateName errorCode errorMessage createdAt source").lean(),
     Transaction.aggregate([{ $match: { type: "CREDIT", mode: "RAZORPAY", createdAt: { $gte: since30 } } }, { $group: { _id: null, amount: { $sum: "$amount" }, count: { $sum: 1 } } }]),
-    Transaction.aggregate([{ $match: { mode: "PLAN_PURCHASE", type: "DEBIT", createdAt: { $gte: since30 } } }, { $group: { _id: null, amount: { $sum: "$amount" }, count: { $sum: 1 } } }]),
+    // Chatbot extra-AI-reply charges (wa_bot_*) are also saved as PLAN_PURCHASE debits; they are not plan sales.
+    Transaction.aggregate([{ $match: { mode: "PLAN_PURCHASE", type: "DEBIT", transactionId: { $not: /^wa_bot_/ }, createdAt: { $gte: since30 } } }, { $group: { _id: null, amount: { $sum: "$amount" }, count: { $sum: 1 } } }]),
     Message.aggregate([{ $match: { billSource: "wallet", billingState: { $in: ["reserved", "settled"] }, createdAt: { $gte: since30 } } }, { $group: { _id: null, paise: { $sum: "$billPaise" }, count: { $sum: 1 } } }]),
     User.aggregate([{ $match: { whatsappWallet: { $gt: 0 } } }, { $group: { _id: null, amount: { $sum: "$whatsappWallet" }, count: { $sum: 1 } } }]),
     Subscription.countDocuments({ status: "ACTIVE", endDate: { $gt: new Date() } }),
@@ -142,6 +217,7 @@ async function overview() {
     Control.countDocuments({ suspended: true }),
     Control.countDocuments({ $expr: { $gt: [{ $size: { $objectToArray: { $ifNull: ["$features", {}] } } }, 0] } }),
     Contact.estimatedDocumentCount(),
+    Control.countDocuments({ numberBlocked: true }),
   ]);
 
   const series = new Map(lastDays(14).map((d) => [d, { day: d, sent: 0, delivered: 0, read: 0, failed: 0, received: 0 }]));
@@ -165,13 +241,25 @@ async function overview() {
   }
   const outbound24 = day.sent + day.delivered + day.read + day.failed + day.queued;
 
-  const byPn = await userIdsByPhoneNumberIds([...topSenders.map((r) => r._id), ...failures.map((f) => f.phoneNumberId)]);
-  const owners = await User.find({ _id: { $in: [...byPn.values()].map((a) => a.userId) } }).select("name mobile email disable").lean();
-  const ownerMap = new Map(owners.map((u) => [String(u._id), u]));
-  const who = (pn) => {
-    const a = byPn.get(pn);
-    return a ? { userId: String(a.userId), user: personOf(ownerMap.get(String(a.userId))), phoneNumber: a.phoneNumber, verifiedName: a.verifiedName } : { userId: null, user: null, phoneNumber: null, verifiedName: null };
-  };
+  const senderGroups = topSenders.map((r) => ({
+    phoneNumberId: r._id.pn || null, campaignId: r._id.campaignId || null,
+    altCampaignId: r.campaignId || null, altUserId: r._id.pn ? r.billUserId || null : null, sent: r.sent, failed: r.failed,
+  }));
+  const who = await senders([...senderGroups, ...failures]);
+  // One row per customer (a customer who changed numbers is added up); unknown senders stay one row per number.
+  const bySender = new Map();
+  for (const g of senderGroups) {
+    const s = who(g);
+    const key = s.userId || s.phoneNumberId || "unknown";
+    const row = bySender.get(key);
+    if (!row) bySender.set(key, { ...s, sent: g.sent, failed: g.failed });
+    else {
+      row.sent += g.sent;
+      row.failed += g.failed;
+      if (!row.phoneNumber && s.phoneNumber) Object.assign(row, { phoneNumber: s.phoneNumber, verifiedName: s.verifiedName, phoneNumberId: s.phoneNumberId });
+    }
+  }
+  const topSenderRows = [...bySender.values()].sort((x, y) => y.sent - x.sent).slice(0, 8);
 
   const statusCount = Object.fromEntries(accounts.map((r) => [r._id || "UNKNOWN", r.count]));
   const attention = await Account.find({ $or: [{ status: "DISCONNECTED" }, { qualityRating: { $in: ["RED", "YELLOW"] } }, { accountReviewStatus: "REJECTED" }] })
@@ -186,6 +274,7 @@ async function overview() {
       connected: statusCount.CONNECTED || 0,
       disconnected: statusCount.DISCONNECTED || 0,
       quality: Object.fromEntries(quality.map((r) => [r._id, r.count])),
+      numberBlocked,
     },
     last24h: { ...day, outbound: outbound24, deliveryRate: outbound24 ? round2(((day.delivered + day.read) / outbound24) * 100) : null, failureRate: outbound24 ? round2((day.failed / outbound24) * 100) : null },
     perDay: [...series.values()],
@@ -201,23 +290,34 @@ async function overview() {
     supportOpen,
     integrationErrors,
     api: { activeKeys, calls24h: apiCalls24 },
-    controls: { suspended, customised },
+    controls: { suspended, customised, numberBlocked },
     contacts,
-    topSenders: topSenders.map((r) => ({ ...who(r._id), sent: r.sent, failed: r.failed })),
-    recentFailures: failures.map((f) => ({ ...who(f.phoneNumberId), to: f.to, templateName: f.templateName || "", errorCode: f.errorCode || null, errorMessage: f.errorMessage || "", source: f.source || "", at: f.createdAt })),
+    topSenders: topSenderRows,
+    recentFailures: failures.map((f) => ({ ...who(f), to: f.to, templateName: f.templateName || "", errorCode: f.errorCode || null, errorMessage: f.errorMessage || "", source: f.source || "", at: f.createdAt })),
     numbersNeedingAttention: attention.map((a) => ({ userId: String(a.userId), user: personOf(attentionMap.get(String(a.userId))), phoneNumber: a.phoneNumber, verifiedName: a.verifiedName, status: a.status, qualityRating: a.qualityRating, accountReviewStatus: a.accountReviewStatus, reason: a.disconnectionReason || a.qualityEvent || "" })),
   };
 }
 
 /* ------------------------------------------------------------------ Customers */
+// Everyone who is or was a WhatsApp customer. The list polls every 30 s and pages/searches
+// often, so the scans run at most once per 30 s (record() clears it after an admin change).
+const CUSTOMER_IDS_TTL = 30 * 1000;
+const customerIdCache = { at: 0, ids: null };
+
 async function customerIds() {
-  const [fromAccounts, fromWallet, fromSubs, fromControls] = await Promise.all([
+  if (customerIdCache.ids && Date.now() - customerIdCache.at < CUSTOMER_IDS_TTL) return [...customerIdCache.ids];
+  const [fromAccounts, fromWallet, fromSubs, fromControls, fromTransactions] = await Promise.all([
     Account.distinct("userId"),
     User.distinct("_id", { whatsappWallet: { $gt: 0 } }),
     Subscription.distinct("userId"),
     Control.distinct("userId"),
+    // Keeps customers whose number was disconnected (the account is deleted) and wallet spent.
+    Transaction.distinct("userId"),
   ]);
-  return [...new Set([...fromAccounts, ...fromWallet, ...fromSubs, ...fromControls].map(String))].map((id) => new mongoose.Types.ObjectId(id));
+  const ids = [...new Set([...fromAccounts, ...fromWallet, ...fromSubs, ...fromControls, ...fromTransactions].filter(Boolean).map(String))].map((id) => new mongoose.Types.ObjectId(id));
+  customerIdCache.at = Date.now();
+  customerIdCache.ids = ids;
+  return [...ids];
 }
 
 async function customers(query = {}) {
@@ -225,15 +325,7 @@ async function customers(query = {}) {
   const ids = await customerIds();
   const filter = { _id: { $in: ids } };
   const q = String(query.q || "").trim();
-  if (q) {
-    const rx = new RegExp(escapeRegex(q), "i");
-    const digits = q.replace(/\D/g, "");
-    const byNumber = digits.length >= 4 ? await Account.distinct("userId", { phoneNumber: { $regex: escapeRegex(digits.slice(-10)).split("").join("\\D*") } }) : [];
-    const or = [{ name: rx }, { email: rx }, { _id: { $in: byNumber } }];
-    if (digits.length >= 4) or.push({ $expr: { $regexMatch: { input: { $toString: "$mobile" }, regex: escapeRegex(digits) } } });
-    if (mongoose.isValidObjectId(q)) or.push({ _id: new mongoose.Types.ObjectId(q) });
-    filter.$or = or;
-  }
+  if (q) filter.$or = [...userSearch(q), { _id: { $in: await userIdsByNumber(q) } }];
   const status = String(query.status || "");
   if (status === "suspended") filter._id = { $in: await Control.distinct("userId", { suspended: true, userId: { $in: ids } }) };
   if (status === "connected" || status === "disconnected") filter._id = { $in: await Account.distinct("userId", { status: status.toUpperCase(), userId: { $in: ids } }) };
@@ -243,11 +335,11 @@ async function customers(query = {}) {
   }
   if (status === "low-quality") filter._id = { $in: await Account.distinct("userId", { qualityRating: { $in: ["RED", "YELLOW"] }, userId: { $in: ids } }) };
 
-  const sort = query.sort === "wallet" ? { whatsappWallet: -1 } : query.sort === "name" ? { name: 1 } : { createdAt: -1 };
-  const [users, total] = await Promise.all([
-    User.find(filter).sort(sort).skip(p.skip).limit(p.limit).select("name mobile email disable whatsappWallet createdAt").lean(),
-    User.countDocuments(filter),
-  ]);
+  // _id last so equal values keep one order and pages never repeat or skip a customer.
+  const sort = query.sort === "wallet" ? { whatsappWallet: -1, _id: -1 } : query.sort === "name" ? { name: 1, _id: 1 } : { createdAt: -1, _id: -1 };
+  const list = User.find(filter).sort(sort).skip(p.skip).limit(p.limit).select("name mobile email disable whatsappWallet createdAt").lean();
+  if (query.sort === "name") list.collation(NAME_COLLATION);
+  const [users, total] = await Promise.all([list, User.countDocuments(filter)]);
   const userIds = users.map((u) => u._id);
   const since30 = new Date(Date.now() - 30 * DAY);
   const [accounts, subs, ctrlDocs] = await Promise.all([
@@ -318,10 +410,10 @@ async function customer(userId) {
     contract.read(id),
     Support.find({ userId: id }).sort({ createdAt: -1 }).limit(5).select("subject category status priority createdAt").lean(),
     Message.aggregate([{ $match: { phoneNumberId: pn, createdAt: { $gte: since30 } } }, { $group: { _id: { direction: "$direction", status: "$status" }, count: { $sum: 1 } } }]),
-    Message.aggregate([{ $match: { phoneNumberId: pn, direction: "OUTBOUND", createdAt: { $gte: since30 } } }, { $group: { _id: { $ifNull: ["$billCategory", "UNKNOWN"] }, count: { $sum: 1 }, paise: { $sum: { $cond: [{ $eq: ["$billSource", "wallet"] }, "$billPaise", 0] } } } }]),
+    Message.aggregate([{ $match: { phoneNumberId: pn, direction: "OUTBOUND", createdAt: { $gte: since30 } } }, { $group: { _id: { $ifNull: ["$billCategory", "UNKNOWN"] }, count: { $sum: 1 }, paise: { $sum: { $cond: [{ $and: [{ $eq: ["$billSource", "wallet"] }, { $ne: ["$billingState", "released"] }] }, "$billPaise", 0] } } } }]),
     Message.aggregate([
-      { $match: { phoneNumberId: pn, createdAt: { $gte: new Date(Date.now() - 13 * DAY) } } },
-      { $group: { _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, direction: "$direction", failed: { $eq: ["$status", "FAILED"] } }, count: { $sum: 1 } } },
+      { $match: { phoneNumberId: pn, createdAt: { $gte: chartStart(14) } } },
+      { $group: { _id: { day: istDay(), direction: "$direction", failed: { $eq: ["$status", "FAILED"] } }, count: { $sum: 1 } } },
     ]),
     Message.find({ phoneNumberId: pn, status: "FAILED" }).sort({ createdAt: -1 }).limit(6).select("to templateName errorCode errorMessage createdAt").lean(),
     controls.getControl(id, { fresh: true }),
@@ -438,8 +530,9 @@ async function grantPlan(admin, userId, body = {}) {
     description: `Admin gave plan ${plan.title} for ${days} days: ${reason}`, previousBalance: round2(user.whatsappWallet), newBalance: round2(user.whatsappWallet),
   });
   await Subscription.updateMany({ userId: id, status: "ACTIVE" }, { $set: { status: "EXPIRED" } });
+  const cycle = days >= 365 ? "ANNUAL" : days >= 90 ? "QUARTERLY" : "MONTHLY";
   const sub = await Subscription.create({
-    userId: id, planId: plan._id, status: "ACTIVE", startDate: new Date(), endDate: new Date(Date.now() + days * DAY), transactionId: txn._id, cycle: "MONTHLY",
+    userId: id, planId: plan._id, status: "ACTIVE", startDate: new Date(), endDate: new Date(Date.now() + days * DAY), transactionId: txn._id, cycle,
     marketingCredits: plan.marketingCredits || 0, utilityCredits: plan.utilityCredits || 0, authenticationCredits: plan.authenticationCredits || 0, serviceCredits: plan.serviceCredits || 0,
   });
   await record(admin, "plan.grant", id, { planId: String(plan._id), plan: plan.title, days, reason });
@@ -514,42 +607,62 @@ async function saveApiPackage(admin, userId, body = {}) {
 async function messages(query = {}) {
   const p = page(query, 100);
   const filter = {};
+  const and = [];
   if (["QUEUED", "SENT", "DELIVERED", "READ", "FAILED"].includes(query.status)) filter.status = query.status;
   if (["INBOUND", "OUTBOUND"].includes(query.direction)) filter.direction = query.direction;
+  // One customer's messages: from their number, from their campaigns (old campaign messages
+  // have no phoneNumberId) and from their API key, even after the number was disconnected.
+  let scope = null;
   if (query.userId) {
-    const account = await Account.findOne({ userId: oid(query.userId) }).select("phoneNumberId").lean();
-    filter.phoneNumberId = account?.phoneNumberId || "__none__";
+    const uid = oid(query.userId);
+    const [pns, campaignIds] = await Promise.all([Account.distinct("phoneNumberId", { userId: uid }), Campaign.distinct("_id", { createdBy: uid })]);
+    scope = { $or: [{ phoneNumberId: { $in: pns.filter(Boolean) } }, { campaignId: { $in: campaignIds } }, { billUserId: uid }] };
+    and.push(scope);
   }
   if (query.source) filter.source = String(query.source).slice(0, 40);
   const q = String(query.q || "").trim();
   if (q) {
-    const digits = q.replace(/\D/g, "");
-    filter.$or = [{ templateName: new RegExp(escapeRegex(q), "i") }, { errorMessage: new RegExp(escapeRegex(q), "i") }];
-    if (digits.length >= 4) filter.$or.push({ to: new RegExp(escapeRegex(digits)) });
+    const rx = new RegExp(escapeRegex(q), "i");
+    const digits = digitsOf(q);
+    const or = [{ templateName: rx }, { errorMessage: rx }];
+    if (digits.length >= 4) {
+      or.push({ to: new RegExp(digits) });
+      const fromNumbers = await Account.distinct("phoneNumberId", { phoneNumber: phoneRx(digits) });
+      if (fromNumbers.length) or.push({ phoneNumberId: { $in: fromNumbers } });
+    }
+    // Meta error codes: saved as text, older rows as numbers (a plain number would be cast to text).
+    if (/^\d+$/.test(q)) or.push({ errorCode: q }, { $expr: { $eq: [{ $convert: { input: "$errorCode", to: "string", onError: null, onNull: null } }, q] } });
+    and.push({ $or: or });
   }
+  if (and.length) filter.$and = and;
   const range = {};
   if (query.from && !Number.isNaN(Date.parse(query.from))) range.$gte = new Date(query.from);
   if (query.to && !Number.isNaN(Date.parse(query.to))) range.$lte = new Date(new Date(query.to).getTime() + DAY - 1);
   if (Object.keys(range).length) filter.createdAt = range;
+  // The createdAt indexes already return equal times in one fixed order, and an _id tiebreak would
+  // make Mongo sort the whole collection on every poll. One customer's messages come from three
+  // indexes and are sorted in memory, so there _id keeps pages from repeating or skipping rows.
+  const sort = scope ? { createdAt: -1, _id: -1 } : { createdAt: -1 };
   const [docs, total] = await Promise.all([
-    Message.find(filter).sort({ createdAt: -1 }).skip(p.skip).limit(p.limit)
-      .select("phoneNumberId to contactName direction type textBody templateName source status errorCode errorMessage billCategory billSource billPaise createdAt sentAt deliveredAt readAt failedAt campaignId").lean(),
+    Message.find(filter).sort(sort).skip(p.skip).limit(p.limit)
+      .select("phoneNumberId to contactName direction type textBody templateName source status errorCode errorMessage billingState billCategory billSource billPaise billUserId createdAt sentAt deliveredAt readAt failedAt campaignId").lean(),
     Message.countDocuments(filter),
   ]);
-  const byPn = await userIdsByPhoneNumberIds([...new Set(docs.map((d) => d.phoneNumberId))]);
-  const owners = new Map((await User.find({ _id: { $in: [...byPn.values()].map((a) => a.userId) } }).select("name mobile email disable").lean()).map((u) => [String(u._id), u]));
+  const who = await senders(docs);
   const rows = docs.map((d) => {
-    const a = byPn.get(d.phoneNumberId);
+    const s = who(d);
+    // A wallet charge that was released (message failed) went back to the customer.
+    const charged = d.billSource === "wallet" && d.billingState !== "released";
     return {
-      id: String(d._id), userId: a ? String(a.userId) : null, user: a ? personOf(owners.get(String(a.userId))) : null, from: a?.phoneNumber || null,
+      id: String(d._id), userId: s.userId, user: s.user, from: s.phoneNumber,
       to: d.to, contactName: d.contactName || "", direction: d.direction, type: d.type, text: String(d.textBody || "").slice(0, 160), templateName: d.templateName || "",
       source: d.source || "", status: d.status, errorCode: d.errorCode || null, errorMessage: d.errorMessage || "",
-      category: d.billCategory || null, charge: d.billSource === "wallet" ? rupees(d.billPaise) : 0, billSource: d.billSource || null,
+      category: d.billCategory || null, charge: charged ? rupees(d.billPaise) : 0, billSource: d.billSource || null, billingState: d.billingState || null,
       at: d.createdAt, deliveredAt: d.deliveredAt, readAt: d.readAt, failedAt: d.failedAt, campaignId: d.campaignId ? String(d.campaignId) : null,
     };
   });
   const errors = query.withErrors === "1" ? await Message.aggregate([
-    { $match: { status: "FAILED", createdAt: { $gte: new Date(Date.now() - 7 * DAY) } } },
+    { $match: { status: "FAILED", createdAt: { $gte: new Date(Date.now() - 7 * DAY) }, ...(scope || {}) } },
     { $group: { _id: { code: "$errorCode", message: "$errorMessage" }, count: { $sum: 1 }, last: { $max: "$createdAt" } } },
     { $sort: { count: -1 } }, { $limit: 8 },
   ]) : [];
@@ -561,17 +674,21 @@ async function numbers(query = {}) {
   const filter = {};
   if (["CONNECTED", "DISCONNECTED"].includes(query.status)) filter.status = query.status;
   if (["GREEN", "YELLOW", "RED"].includes(query.quality)) filter.qualityRating = query.quality;
-  if (query.quality === "UNKNOWN") filter.qualityRating = { $in: [null, "", "UNKNOWN"] };
+  // Everything the Quality pill shows as "Unknown quality" (missing, empty, UNKNOWN, NA, …).
+  if (query.quality === "UNKNOWN") filter.qualityRating = { $nin: ["GREEN", "YELLOW", "RED"] };
   if (query.state === "blocked") filter.userId = { $in: await Control.distinct("userId", { numberBlocked: true }) };
   if (query.state === "suspended") filter.userId = { $in: await Control.distinct("userId", { suspended: true }) };
   const q = String(query.q || "").trim();
   if (q) {
     const rx = new RegExp(escapeRegex(q), "i");
-    const users = await User.distinct("_id", { $or: [{ name: rx }, { email: rx }] });
-    filter.$or = [{ verifiedName: rx }, { businessName: rx }, { phoneNumber: new RegExp(escapeRegex(q.replace(/\D/g, "") || q)) }, { userId: { $in: users } }];
+    const digits = digitsOf(q);
+    // Owner name, email, login mobile or user id, among number owners only.
+    const users = await searchUserIds(q, await Account.distinct("userId"));
+    filter.$or = [{ verifiedName: rx }, { businessName: rx }, { userId: { $in: users } }];
+    if (digits) filter.$or.push({ phoneNumber: phoneRx(digits) });
   }
   const [docs, total] = await Promise.all([
-    Account.find(filter).sort({ updatedAt: -1 }).skip(p.skip).limit(p.limit).select(ACCOUNT_FIELDS).lean(),
+    Account.find(filter).sort({ updatedAt: -1, _id: -1 }).skip(p.skip).limit(p.limit).select(`${ACCOUNT_FIELDS} tokenExpiresAt`).lean(),
     Account.countDocuments(filter),
   ]);
   const owners = new Map((await User.find({ _id: { $in: docs.map((d) => d.userId) } }).select("name mobile email disable whatsappWallet").lean()).map((u) => [String(u._id), u]));
@@ -582,13 +699,16 @@ async function numbers(query = {}) {
   ]);
   const usageMap = new Map(usage.map((u) => [u._id, u]));
   const pns = docs.map((d) => d.phoneNumberId).filter(Boolean);
-  const [todayRows, tierRows, ctrlRows] = await Promise.all([
+  const [todayRows, tierRows, ctrlRows, sharedRows] = await Promise.all([
     Message.aggregate([{ $match: { phoneNumberId: { $in: pns }, direction: "OUTBOUND", createdAt: { $gte: sendGuard.dayStart() } } }, { $group: { _id: "$phoneNumberId", n: { $sum: 1 } } }]),
     Message.aggregate([{ $match: { phoneNumberId: { $in: pns }, direction: "OUTBOUND", type: "TEMPLATE", createdAt: { $gte: new Date(Date.now() - DAY) } } }, { $group: { _id: { pn: "$phoneNumberId", to: "$to" } } }, { $group: { _id: "$_id.pn", n: { $sum: 1 } } }]),
     Control.find({ userId: { $in: docs.map((d) => d.userId) } }).select("userId suspended numberBlocked limits").lean(),
+    // One phoneNumberId connected on two accounts: only one of them can really send.
+    Account.aggregate([{ $match: { status: "CONNECTED", phoneNumberId: { $in: pns } } }, { $group: { _id: "$phoneNumberId", count: { $sum: 1 } } }]),
   ]);
   const todayMap = new Map(todayRows.map((r) => [r._id, r.n]));
   const tierMap = new Map(tierRows.map((r) => [r._id, r.n]));
+  const sharedMap = new Map(sharedRows.map((r) => [r._id, r.count]));
   const ctrlMap = new Map(ctrlRows.map((c) => [String(c.userId), c]));
   const limitsByUser = new Map(await Promise.all(docs.map(async (d) => [String(d.userId), await controls.limitsFor(d.userId)])));
   const packages = new Map((await require("../../models/developerContractModel").find({ userId: { $in: docs.map((d) => d.userId) } }).select("userId requestsPerMinute").lean()).map((c) => [String(c.userId), c]));
@@ -603,6 +723,8 @@ async function numbers(query = {}) {
     connectedVia: d.connectedVia || null, wabaId: d.wabaId || null, phoneNumberId: d.phoneNumberId || null, disconnectionReason: d.disconnectionReason || null,
     lastHealthEvent: (d.healthEvents || []).slice(-1)[0] || null,
     sent7d: usageMap.get(d.phoneNumberId)?.sent || 0, failed7d: usageMap.get(d.phoneNumberId)?.failed || 0, updatedAt: d.updatedAt, connectedAt: d.createdAt,
+    tokenExpiresAt: d.tokenExpiresAt || null, tokenExpired: Boolean(d.tokenExpiresAt && d.tokenExpiresAt <= Date.now()),
+    sharedNumber: (sharedMap.get(d.phoneNumberId) || 0) > 1,
   }));
   return paged(rows, total, p);
 }
@@ -648,8 +770,7 @@ async function numberDetail(userId) {
   if (!account) throw fail(404, "This customer has no WhatsApp number");
   const pn = account.phoneNumberId || "__none__";
   const today = sendGuard.dayStart();
-  const since14 = new Date(Date.now() - 13 * DAY);
-  since14.setUTCHours(0, 0, 0, 0);
+  const since14 = chartStart(14);
   const minute = Math.floor(Date.now() / 60000);
   const Window = require("../../models/developerRequestWindowModel");
   const [control, limits, sentToday, failedToday, uniq24h, perDay, templates, campaigns, failures, topErrors, apiWindow, callsToday, keys, pkg] = await Promise.all([
@@ -660,7 +781,7 @@ async function numberDetail(userId) {
     Message.distinct("to", { phoneNumberId: pn, direction: "OUTBOUND", type: "TEMPLATE", createdAt: { $gte: new Date(Date.now() - DAY) } }).then((r) => r.length),
     Message.aggregate([
       { $match: { phoneNumberId: pn, createdAt: { $gte: since14 } } },
-      { $group: { _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, direction: "$direction", status: "$status" }, count: { $sum: 1 } } },
+      { $group: { _id: { day: istDay(), direction: "$direction", status: "$status" }, count: { $sum: 1 } } },
     ]),
     Template.aggregate([{ $match: { createdBy: id } }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
     Campaign.find({ createdBy: id, status: { $in: ["RUNNING", "QUEUED", "SCHEDULED", "PAUSED"] } }).sort({ createdAt: -1 }).limit(8).select("name status totalContacts sendRatePerMinute stats scheduledAt createdAt").lean(),
@@ -754,37 +875,75 @@ async function refreshFromMeta(admin, userId) {
   return snapshot;
 }
 
-async function integrations(query = {}) {
-  const p = page(query);
+// Google Sheets imports are saved apart from the other integrations (whatsappSheet).
+const SHEETS_APP = "google-sheets";
+
+async function sheetRows(query, p) {
+  // A sheet cannot be paused or need a reconnect, so those filters list none.
+  const filter = query.state === "error" ? { lastError: { $nin: ["", null] } } : ["paused", "reconnect"].includes(query.state) ? { _id: { $in: [] } } : {};
+  const [docs, total] = await Promise.all([
+    Sheet.find(filter).sort({ createdAt: -1, _id: -1 }).skip(p.skip).limit(p.limit).select("userId name rowsImported lastSyncAt lastError createdAt updatedAt").lean(),
+    Sheet.countDocuments(filter),
+  ]);
+  const rows = docs.map((s) => ({
+    id: String(s._id), userId: String(s.userId), app: SHEETS_APP, label: s.name || "", paused: false, needsReconnect: false,
+    stats: { imported: s.rowsImported || 0, lastSyncAt: s.lastSyncAt || null, lastError: s.lastError || "" },
+    mappings: 0, connectedAt: s.createdAt, updatedAt: s.updatedAt,
+  }));
+  return { rows, total };
+}
+
+async function integrationRows(query, p) {
   const filter = {};
   if (query.app) filter.app = String(query.app).slice(0, 30);
   if (query.state === "error") filter["stats.lastError"] = { $nin: ["", null] };
   if (query.state === "paused") filter["config.paused"] = true;
   if (query.state === "reconnect") filter["config.needsReconnect"] = true;
-  const [docs, total, byApp] = await Promise.all([
-    Integration.find(filter).sort({ updatedAt: -1 }).skip(p.skip).limit(p.limit).select("userId app label config.paused config.needsReconnect stats mappings.enabled createdAt updatedAt").lean(),
+  // Newest connection first, not last updated: stats change on every event and would reshuffle pages.
+  const [docs, total] = await Promise.all([
+    Integration.find(filter).sort({ createdAt: -1, _id: -1 }).skip(p.skip).limit(p.limit).select("userId app label config.paused config.needsReconnect stats mappings.enabled createdAt updatedAt").lean(),
     Integration.countDocuments(filter),
-    Integration.aggregate([{ $group: { _id: "$app", count: { $sum: 1 }, errors: { $sum: { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ["$stats.lastError", ""] } }, 0] }, 1, 0] } }, sent: { $sum: { $ifNull: ["$stats.sent", 0] } }, imported: { $sum: { $ifNull: ["$stats.imported", 0] } } } }, { $sort: { count: -1 } }]),
   ]);
-  const owners = new Map((await User.find({ _id: { $in: docs.map((d) => d.userId) } }).select("name mobile email disable").lean()).map((u) => [String(u._id), u]));
   const rows = docs.map((d) => ({
-    id: String(d._id), userId: String(d.userId), user: personOf(owners.get(String(d.userId))), app: d.app, label: d.label || "",
+    id: String(d._id), userId: String(d.userId), app: d.app, label: d.label || "",
     paused: Boolean(d.config?.paused), needsReconnect: Boolean(d.config?.needsReconnect), stats: d.stats || {},
     mappings: (d.mappings || []).length, connectedAt: d.createdAt, updatedAt: d.updatedAt,
   }));
-  return { ...paged(rows, total, p), byApp: byApp.map((a) => ({ app: a._id, count: a.count, errors: a.errors, sent: a.sent, imported: a.imported })) };
+  return { rows, total };
+}
+
+async function integrations(query = {}) {
+  const p = page(query);
+  const [list, byApp, sheets] = await Promise.all([
+    query.app === SHEETS_APP ? sheetRows(query, p) : integrationRows(query, p),
+    Integration.aggregate([{ $group: { _id: "$app", count: { $sum: 1 }, errors: { $sum: { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ["$stats.lastError", ""] } }, 0] }, 1, 0] } }, sent: { $sum: { $ifNull: ["$stats.sent", 0] } }, imported: { $sum: { $ifNull: ["$stats.imported", 0] } } } }, { $sort: { count: -1 } }]),
+    Sheet.aggregate([{ $group: { _id: null, count: { $sum: 1 }, errors: { $sum: { $cond: [{ $gt: [{ $strLenCP: { $ifNull: ["$lastError", ""] } }, 0] }, 1, 0] } }, imported: { $sum: { $ifNull: ["$rowsImported", 0] } } } }]),
+  ]);
+  const owners = new Map((await User.find({ _id: { $in: list.rows.map((r) => r.userId).filter(isHexId) } }).select("name mobile email disable").lean()).map((u) => [String(u._id), u]));
+  const rows = list.rows.map((r) => ({ ...r, user: personOf(owners.get(r.userId)) }));
+  const apps = byApp.map((a) => ({ app: a._id, count: a.count, errors: a.errors, sent: a.sent, imported: a.imported }));
+  if (sheets[0]?.count) {
+    apps.push({ app: SHEETS_APP, count: sheets[0].count, errors: sheets[0].errors, sent: 0, imported: sheets[0].imported });
+    apps.sort((a, b) => b.count - a.count);
+  }
+  return { ...paged(rows, list.total, p), byApp: apps };
 }
 
 async function apiUsage(query = {}) {
   const p = page(query);
-  const since14 = new Date(Date.now() - 13 * DAY);
-  since14.setUTCHours(0, 0, 0, 0);
+  const since14 = chartStart(14);
   const filter = query.state === "revoked" ? { revokedAt: { $ne: null } } : query.state === "all" ? {} : { revokedAt: null };
+  // Optional customer search (name, email, mobile, WhatsApp number or user id), among key owners.
+  const q = String(query.q || "").trim();
+  if (q) filter.userId = { $in: await searchUserIds(q, await Key.distinct("userId")) };
+  // Only wallet charges that stood: a failed call's wallet charge was given back.
+  const charged = { $cond: [{ $and: [{ $eq: ["$billSource", "wallet"] }, { $ne: ["$status", "FAILED"] }] }, { $ifNull: ["$billPaise", 0] }, 0] };
   const [docs, total, perDay, packages] = await Promise.all([
-    Key.find(filter).sort({ lastUsedAt: -1, createdAt: -1 }).skip(p.skip).limit(p.limit).select("userId name prefix last4 service access lastUsedAt callCount revokedAt createdAt").lean(),
+    Key.find(filter).sort({ lastUsedAt: -1, createdAt: -1, _id: -1 }).skip(p.skip).limit(p.limit).select("userId name prefix last4 service access lastUsedAt callCount revokedAt createdAt").lean(),
     Key.countDocuments(filter),
-    Call.aggregate([{ $match: { createdAt: { $gte: since14 } } }, { $group: { _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt" } }, failed: { $eq: ["$status", "FAILED"] } }, count: { $sum: 1 }, paise: { $sum: { $ifNull: ["$billPaise", 0] } } } }]),
-    require("../../models/developerContractModel").countDocuments({ expiresAt: { $gt: new Date() } }),
+    Call.aggregate([{ $match: { createdAt: { $gte: since14 } } }, { $group: { _id: { day: istDay(), failed: { $eq: ["$status", "FAILED"] } }, count: { $sum: 1 }, paise: { $sum: charged } } }]),
+    // A package with both services switched off allows nothing.
+    require("../../models/developerContractModel").countDocuments({ expiresAt: { $gt: new Date() }, $or: [{ whatsapp: true }, { chatbot: true }] }),
   ]);
   const owners = new Map((await User.find({ _id: { $in: docs.map((d) => d.userId) } }).select("name mobile email disable").lean()).map((u) => [String(u._id), u]));
   const series = new Map(lastDays(14).map((d) => [d, { day: d, calls: 0, failed: 0, charged: 0 }]));
@@ -833,7 +992,7 @@ async function audit(query = {}) {
   const filter = {};
   if (query.userId) filter.userId = oid(query.userId);
   if (query.action) filter.action = new RegExp(`^${escapeRegex(String(query.action))}`);
-  const [docs, total] = await Promise.all([Audit.find(filter).sort({ at: -1 }).skip(p.skip).limit(p.limit).lean(), Audit.countDocuments(filter)]);
+  const [docs, total] = await Promise.all([Audit.find(filter).sort({ at: -1, _id: -1 }).skip(p.skip).limit(p.limit).lean(), Audit.countDocuments(filter)]);
   const owners = new Map((await User.find({ _id: { $in: docs.map((d) => d.userId).filter(Boolean) } }).select("name mobile email disable").lean()).map((u) => [String(u._id), u]));
   return paged(docs.map((d) => ({ ...auditView(d), user: d.userId ? personOf(owners.get(String(d.userId))) : null })), total, p);
 }

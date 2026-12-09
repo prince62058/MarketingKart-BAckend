@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const puppeteer = require("puppeteer");
 const nodemailer = require("nodemailer");
 const { uploadBuffer } = require("../utils/spacesClient");
@@ -10,7 +11,7 @@ const invoiceModel = require("../models/invoiceModel.js");
 const planModel = require("../models/planModel.js");
 const { adInvoiceLines, legacyAdInvoiceLines, campaignDays } = require("../helpers/adInvoice.js");
 const { nextInvoiceNumber } = require("../services/serviceInvoiceService");
-const { invoiceTheme } = require("../helpers/invoiceThemes.js");
+const { invoiceTheme, SERVICES } = require("../helpers/invoiceThemes.js");
 const { pickChrome, escapeHtml, placeholderBank, chromeFromBody } = require("../helpers/invoiceChrome.js");
 const { resolveTemplate } = require("../helpers/invoiceTemplates.js");
 const { mkFullLogoB64, mkIconLogoB64 } = require("../utils/invoiceLogos.js");
@@ -628,39 +629,116 @@ exports.getInvoiceByBusinessIdByAdmins = async (req, res) => {
   }
 };
 
+// The admin routes are /updateInvoice/:id and /deleteInvoice/:id; older callers sent ?invoiceId=.
+function invoiceIdFrom(req) {
+  const id = req.params.id || req.params.invoiceId || req.query.invoiceId;
+  return mongoose.isValidObjectId(id) ? String(id) : null;
+}
+
+// Invoices a payment wrote (Meta ad, WhatsApp recharge or plan, AI Video) carry that payment's
+// reference. They bill what the customer was actually charged, so their amounts are never edited.
+// Meta ad invoices saved before 2026-11-19 have no reference, only the ad amounts, the ad type and
+// the plan; createInvoice never writes those, so they mark a payment's invoice too.
+const PAYMENT_KEYS = ["transactionId", "paymentMethod", "adsAmount", "commisionAmount", "paymentGetWayFee", "adsTypeId", "planId", "packageName"];
+const isPaymentBacked = (invoice) =>
+  Boolean(
+    String(invoice?.transactionId || "").trim() ||
+    String(invoice?.paymentMethod || "").trim() ||
+    invoice?.adsAmount != null ||
+    invoice?.commisionAmount != null ||
+    String(invoice?.paymentGetWayFee ?? "").trim() ||
+    invoice?.adsTypeId ||
+    invoice?.planId ||
+    String(invoice?.packageName || "").trim()
+  );
+
+const INVOICE_STATUSES = invoiceModel.schema.path("status").enumValues;
+
+// A status the invoice schema allows, or null.
+function invoiceStatus(value) {
+  const status = String(value ?? "").trim().toUpperCase();
+  return INVOICE_STATUSES.includes(status) ? status : null;
+}
+
+// The service a manual invoice bills, which picks its colours and label. Unknown values are ignored.
+function invoiceServiceFrom(value) {
+  const service = String(value ?? "").trim().toUpperCase();
+  return SERVICES.includes(service) ? service : null;
+}
+
+const CUSTOMER_KEYS = ["clientName", "companyName", "addressLine1", "cityStatePin", "gstin"];
+// The text the panel's invoice form starts with. Saved as is it would print over the customer's
+// own name, business or GST number, so it is stored empty and the bill falls back to those.
+const FORM_PLACEHOLDERS = new Set(["client name", "company name", "address line 1", "city, state - pin", "gstin (if applicable)"]);
+
+function customerFields(body) {
+  const out = {};
+  for (const key of CUSTOMER_KEYS) {
+    if (body[key] === undefined) continue;
+    const value = String(body[key] ?? "").slice(0, 300);
+    out[key] = FORM_PLACEHOLDERS.has(value.trim().toLowerCase()) ? "" : value;
+  }
+  return out;
+}
+
+// The panel's edit form fills an empty "Bill To" name with the account's name (or e-mail, or
+// "Customer") and an empty company with the business name. Saved back, the account name would print
+// over the GST-registered or business name the bill shows. While the invoice has no name of its own,
+// a value that only repeats that prefill is not stored, so the bill prints as it did.
+async function dropPrefilledCustomer(fields, existing) {
+  const same = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
+  const businessName = existing.businessId?.businessName;
+  if (fields.companyName !== undefined && !String(existing.companyName || "").trim() && businessName && same(fields.companyName, businessName)) {
+    delete fields.companyName;
+  }
+  if (fields.clientName === undefined || String(existing.clientName || "").trim()) return fields;
+  const account = existing.userId || {};
+  if (![account.name, account.email, "Customer"].some((value) => value && same(fields.clientName, value))) return fields;
+  const gst = account._id
+    ? await GstOfUserModel.findOne({ userId: account._id }).select("gstRegisteredName").lean()
+    : null;
+  if (String(gst?.gstRegisteredName || businessName || "").trim()) delete fields.clientName;
+  return fields;
+}
+
 // Create / Generate Custom or Dynamic Invoice
 exports.createInvoice = async (req, res) => {
   try {
-    const { 
-      userId, 
-      businessId, 
-      items = [], 
-      subTotal, 
-      gstAmount, 
-      totalAmount, 
-      dueDate, 
+    const {
+      userId,
+      businessId,
+      items: bodyItems = [],
+      subTotal,
+      gstAmount,
+      totalAmount,
+      dueDate,
       paymentTerms = "Net 15 Days",
-      status = "PAID" 
+      status = "PAID"
     } = req.body;
+    const items = Array.isArray(bodyItems) ? bodyItems : [];
 
-    const companyData = await companyModel.findOne();
-    const prefix = companyData?.invoicePrefix || "MKAI";
-    const year = new Date().getFullYear();
-    const count = await invoiceModel.countDocuments();
-    const invoiceNumber = `${prefix}/${year}/${String(count + 1).padStart(4, "0")}`;
+    const invoiceState = status == null || status === "" ? "PAID" : invoiceStatus(status);
+    if (!invoiceState) {
+      return res.status(400).json({ success: false, message: `Status must be one of ${INVOICE_STATUSES.join(", ")}` });
+    }
 
-    const calculatedSubTotal = subTotal !== undefined 
-      ? Number(subTotal) 
+    // Numbered on the same sequence as the invoices payments write (the highest number on file + 1),
+    // so deleting an older invoice no longer makes the next number repeat one still on file.
+    // A number typed in the form is not used.
+    const invoiceNumber = await nextInvoiceNumber(invoiceModel, companyModel);
+
+    const calculatedSubTotal = subTotal !== undefined
+      ? Number(subTotal)
       : items.reduce((acc, it) => acc + (Number(it.amount) || (Number(it.qty) * Number(it.unitPrice)) || 0), 0);
     const calculatedGst = gstAmount !== undefined ? Number(gstAmount) : Math.round(calculatedSubTotal * 0.18);
     const calculatedTotal = totalAmount !== undefined ? Number(totalAmount) : (calculatedSubTotal + calculatedGst);
 
     const wording = chromeFromBody(req.body);
-    for (const key of ["clientName", "companyName", "addressLine1", "cityStatePin", "gstin"]) {
-      if (req.body[key] !== undefined) wording[key] = String(req.body[key] ?? "").slice(0, 300);
-    }
+    Object.assign(wording, customerFields(req.body));
     if (req.body.gstRate !== undefined) wording.gstRate = Number(req.body.gstRate) || 0;
     if (/^[0-9a-f]{24}$/i.test(String(req.body.templateId || ""))) wording.templateId = req.body.templateId;
+    const service = invoiceServiceFrom(req.body.service);
+    if (service) wording.service = service;
     const newInvoice = await invoiceModel.create({
       userId,
       businessId,
@@ -678,7 +756,7 @@ exports.createInvoice = async (req, res) => {
       totalAmount: calculatedTotal,
       dueDate: dueDate ? new Date(dueDate) : new Date(Date.now() + 15 * 86400000),
       paymentTerms,
-      status,
+      status: invoiceState,
     });
 
     const populated = await invoiceModel
@@ -699,11 +777,29 @@ exports.createInvoice = async (req, res) => {
 // Update invoice details (editable from admin)
 exports.updateInvoice = async (req, res) => {
   try {
-    const invoiceId = req.query.invoiceId || req.params.invoiceId;
+    const invoiceId = invoiceIdFrom(req);
+    if (!invoiceId) {
+      return res.status(400).json({ success: false, message: "A valid invoice id is required" });
+    }
+    const existing = await invoiceModel
+      .findById(invoiceId)
+      .select([...PAYMENT_KEYS, ...CUSTOMER_KEYS, "userId", "businessId"].join(" "))
+      .populate("userId", "name email")
+      .populate("businessId", "businessName")
+      .lean();
+    if (!existing) {
+      return res.status(404).json({ success: false, message: "Invoice not found" });
+    }
+    const paymentBacked = isPaymentBacked(existing);
+
     const { items, subTotal, gstAmount, totalAmount, dueDate, paymentTerms, status, invoiceNumber } = req.body;
+    const invoiceState = status ? invoiceStatus(status) : null;
+    if (status && !invoiceState) {
+      return res.status(400).json({ success: false, message: `Status must be one of ${INVOICE_STATUSES.join(", ")}` });
+    }
 
     const updateFields = {};
-    if (items) {
+    if (Array.isArray(items)) {
       updateFields.items = items.map((it) => ({
         description: it.description,
         subDescription: it.subDescription || "",
@@ -717,15 +813,24 @@ exports.updateInvoice = async (req, res) => {
     if (totalAmount !== undefined) updateFields.totalAmount = Number(totalAmount);
     if (dueDate) updateFields.dueDate = new Date(dueDate);
     if (paymentTerms) updateFields.paymentTerms = paymentTerms;
-    if (status) updateFields.status = status;
+    if (invoiceState) updateFields.status = invoiceState;
     if (invoiceNumber) updateFields.invoiceNumber = invoiceNumber;
     Object.assign(updateFields, chromeFromBody(req.body));
-    for (const key of ["clientName", "companyName", "addressLine1", "cityStatePin", "gstin"]) {
-      if (req.body[key] !== undefined) updateFields[key] = String(req.body[key] ?? "").slice(0, 300);
-    }
+    Object.assign(updateFields, await dropPrefilledCustomer(customerFields(req.body), existing));
     if (req.body.gstRate !== undefined) updateFields.gstRate = Number(req.body.gstRate) || 0;
     if (req.body.templateId === null || req.body.templateId === "") updateFields.templateId = null;
     else if (/^[0-9a-f]{24}$/i.test(String(req.body.templateId || ""))) updateFields.templateId = req.body.templateId;
+    const service = invoiceServiceFrom(req.body.service);
+    if (service) updateFields.service = service;
+
+    // A paid invoice is the record of a real charge: its number, lines, amounts, service and wording
+    // stay as the payment wrote them. Only who it is billed to, the notes and the status can change.
+    let ignoredFields = [];
+    if (paymentBacked) {
+      const editable = new Set([...CUSTOMER_KEYS, "notes", "status"]);
+      ignoredFields = Object.keys(updateFields).filter((key) => !editable.has(key));
+      for (const key of ignoredFields) delete updateFields[key];
+    }
 
     const updated = await invoiceModel.findByIdAndUpdate(
       invoiceId,
@@ -741,20 +846,52 @@ exports.updateInvoice = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: "Invoice updated successfully",
+      message: ignoredFields.length
+        ? "Invoice updated. A paid invoice keeps its number, items and amounts; only the billing details, notes and status were changed."
+        : "Invoice updated successfully",
       data: updated,
+      paymentBacked,
+      ignoredFields,
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// Delete invoice
+// Delete invoice. A manual invoice is deleted; a paid one is kept for the records and marked cancelled.
 exports.deleteInvoice = async (req, res) => {
   try {
-    const invoiceId = req.query.invoiceId || req.params.invoiceId;
-    await invoiceModel.findByIdAndDelete(invoiceId);
-    return res.status(200).json({ success: true, message: "Invoice deleted successfully" });
+    const invoiceId = invoiceIdFrom(req);
+    if (!invoiceId) {
+      return res.status(400).json({ success: false, message: "A valid invoice id is required" });
+    }
+    const invoice = await invoiceModel.findById(invoiceId).select(PAYMENT_KEYS.join(" ")).lean();
+    if (!invoice) {
+      return res.status(404).json({ success: false, message: "Invoice not found" });
+    }
+
+    if (isPaymentBacked(invoice)) {
+      const cancelledInvoice = await invoiceModel.findByIdAndUpdate(
+        invoiceId,
+        { $set: { status: "CANCELLED" } },
+        { new: true }
+      );
+      if (!cancelledInvoice) {
+        return res.status(404).json({ success: false, message: "Invoice not found" });
+      }
+      return res.status(200).json({
+        success: true,
+        message: "This invoice records a payment, so it was kept and marked cancelled instead of deleted",
+        cancelled: true,
+        data: cancelledInvoice,
+      });
+    }
+
+    const removed = await invoiceModel.findByIdAndDelete(invoiceId);
+    if (!removed) {
+      return res.status(404).json({ success: false, message: "Invoice not found" });
+    }
+    return res.status(200).json({ success: true, message: "Invoice deleted successfully", cancelled: false });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });
   }
@@ -836,6 +973,8 @@ async function renderStoredInvoice(invoice) {
     const gstRate = invoice.gstRate ?? 18;
     const totalVal = invoice.totalAmount || (subTotal + gstVal);
     const paid = String(invoice.status || "").toUpperCase() === "PAID";
+    // A cancelled bill (a paid one is cancelled instead of deleted) asks for no payment.
+    const cancelled = String(invoice.status || "").toUpperCase() === "CANCELLED";
     const createdMoment = invoice.createdAt ? moment(invoice.createdAt) : moment();
     const dateFormatted = createdMoment.format("DD MMM YYYY");
     const storedDue = invoice.dueDate ? moment(invoice.dueDate) : null;
@@ -844,7 +983,11 @@ async function renderStoredInvoice(invoice) {
       ? storedDue.format("DD MMM YYYY")
       : createdMoment.clone().add(15, "days").format("DD MMM YYYY");
     const stockPayNote = /please make the payment within the due date/i.test(String(invoice.notes || notesContent || ""));
-    const notesForBill = paid && stockPayNote ? chrome.paidNotes : notesContent;
+    const notesForBill = paid && stockPayNote
+      ? chrome.paidNotes
+      : cancelled
+        ? String(notesContent || "").split("\n").filter((line) => !/please make the payment within the due date/i.test(line)).join("\n")
+        : notesContent;
     const invoiceNo = invoice.invoiceNumber || `MKAI/${createdMoment.format("YYYY")}/${String(invoice._id || "").slice(-4).toUpperCase()}`;
     const money = (amount) => Number(amount || 0).toLocaleString("en-IN");
     const bankLooksPlaceholder = !invoice._preview && placeholderBank(chrome.accountNumber, chrome.ifscCode);
@@ -854,15 +997,17 @@ async function renderStoredInvoice(invoice) {
       [label("invoiceDateLabel"), dateFormatted],
       ...(paid
         ? [[label("statusLabel"), label("paidWord")]]
-        : [[label("dueDateLabel"), dueDateFormatted], [label("paymentTermsLabel"), e(chrome.paymentTerms || "Net 15 Days")]]),
+        : cancelled
+          ? [[label("statusLabel"), "Cancelled"]]
+          : [[label("dueDateLabel"), dueDateFormatted], [label("paymentTermsLabel"), e(chrome.paymentTerms || "Net 15 Days")]]),
       invoice.paymentMethod ? [label("paidViaLabel"), e(invoice.paymentMethod)] : null,
       invoice.transactionId ? [label("paymentIdLabel"), e(invoice.transactionId)] : null,
       String(chrome.companyGstin || "").trim() ? [label("companyGstLabel"), e(chrome.companyGstin)] : null,
     ]);
-    const paymentTitle = paid ? label("paidTitle") : (bankLooksPlaceholder ? label("paymentStatusTitle") : label("paymentTitle"));
-    const paymentTable = paid || bankLooksPlaceholder
+    const paymentTitle = paid ? label("paidTitle") : (cancelled || bankLooksPlaceholder ? label("paymentStatusTitle") : label("paymentTitle"));
+    const paymentTable = paid || cancelled || bankLooksPlaceholder
       ? kv([
-          [label("statusLabel"), paid ? label("paidWord") : e(String(invoice.status || "Due"))],
+          [label("statusLabel"), paid ? label("paidWord") : cancelled ? "Cancelled" : e(String(invoice.status || "Due"))],
           invoice.paymentMethod ? [label("paidViaLabel"), e(invoice.paymentMethod)] : null,
           paid ? [label("paidOnLabel"), dateFormatted] : null,
         ])

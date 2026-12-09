@@ -7,6 +7,7 @@ const External = require('../models/ExternalCampaignsModel');
 const axios = require('axios');
 const { assertGeoMatches } = require('../helpers/metaGeoTargeting');
 const { syncCampaignStatuses } = require('../helpers/metaStatusHelper');
+const { metaErrorDetail } = require('../helpers/metaError');
 
 const fundingIssue = message => /insufficient.*(fund|balance)|payment|billing|spending limit|account.*balance/i.test(message || '');
 const SPEND_CAP_MIN_RUPEES = 10000;
@@ -14,6 +15,9 @@ const MAX_DELIVERY_ATTEMPTS = 6;
 const MAX_PREBUILD_ATTEMPTS = 4;
 const LEASE_MS = 15 * 60000;
 const metaAuth = () => ({ headers: { Authorization: `Bearer ${process.env.systemUserAccessToken}` }, timeout: 20000 });
+// The readable line stays as it was: Meta's message on a raw Meta reply, else the Error's own
+// message, which for the ad builders' re-thrown Error is already the builder's readable text
+// (it prefers Meta's user title over the raw message). The structured error is metaErrorDetail.
 const metaMessage = error => {
   const detail = error?.response?.data?.error;
   return explainMetaRefusal(detail?.error_user_msg || detail?.message || error?.message || 'Meta request failed');
@@ -90,7 +94,7 @@ async function approveCampaign(id, adminId) {
     { _id: id, approvalStatus: 'PENDING', paymentStatus: 'APPROVED', refundedAt: null },
     { $set: { approvalStatus: 'APPROVED', approvedBy: adminId, approvedAt: new Date(), status: 'PREPARING',
       submissionPayload: payload, startDate: new Date(payload.startDate * 1000).toUTCString(), endDate: new Date(payload.endDate * 1000).toUTCString(),
-      deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: new Date(), metaCreateError: null } }, { new: true },
+      deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: new Date(), metaCreateError: null, metaErrorDetail: null } }, { new: true },
   );
   if (!saved) throw new Error('This request has already been reviewed');
   return saved;
@@ -237,7 +241,7 @@ async function deliverCampaign(campaign, deps = {}) {
     });
   }
   await models.Campaign.updateOne({ _id: campaign._id, approvalStatus: 'APPROVED' }, {
-    $set: { deliveryJobState: 'DONE', status: 'PREPARING', metaCreateError: null, metaStatusReason: null },
+    $set: { deliveryJobState: 'DONE', status: 'PREPARING', metaCreateError: null, metaErrorDetail: null, metaStatusReason: null },
     $unset: { deliveryJobLease: 1, nextDeliveryAttemptAt: 1 },
   });
   if (!deps.models) await syncCampaignStatuses([await Campaign.findById(campaign._id)]);
@@ -270,19 +274,21 @@ async function runPrebuild(campaign, deps = {}) {
   try {
     await prebuildCampaign(campaign, deps);
     const after = await Campaign.findOneAndUpdate({ _id: campaign._id, metaPrebuildState: 'RUNNING' },
-      { $set: { metaPrebuildState: 'DONE', metaPrebuiltAt: new Date(), metaCreateError: null },
+      { $set: { metaPrebuildState: 'DONE', metaPrebuiltAt: new Date(), metaCreateError: null, metaErrorDetail: null },
         $unset: { metaPrebuildLease: 1, nextMetaPrebuildAt: 1 } }, { new: true });
     // Rejected while it was being built: nothing of it may stay on Meta.
     const latest = after || await Campaign.findById(campaign._id);
     if (latest && (latest.approvalStatus === 'REJECTED' || latest.refundedAt)) await removeFromMeta(latest);
   } catch (error) {
+    // metaCreateError keeps the readable reason; metaErrorDetail keeps Meta's own error whole.
+    const detail = metaErrorDetail(error);
     const message = metaMessage(error);
     const attempts = (campaign.metaPrebuildAttempts || 0) + 1;
     const retry = retryableIssue({ ...error, message }) && attempts < MAX_PREBUILD_ATTEMPTS;
     // Still waiting for the admin: the error is shown to them, and approving tries the build again.
     await Campaign.updateOne({ _id: campaign._id, metaPrebuildState: 'RUNNING' }, {
       $set: { metaPrebuildState: retry ? 'QUEUED' : 'FAILED', metaPrebuildAttempts: attempts, metaCreateError: message,
-        nextMetaPrebuildAt: new Date(Date.now() + 5 * 60000) },
+        metaErrorDetail: detail, nextMetaPrebuildAt: new Date(Date.now() + 5 * 60000) },
       $unset: { metaPrebuildLease: 1 },
     });
     console.warn('[adApproval] Meta prebuild failed:', message);
@@ -325,14 +331,14 @@ async function workerTick(deps = {}) {
       { $set: { deliveryJobLease: new Date(Date.now() + 15 * 60000) } }).catch(() => {}), 30000);
     try { await deliverCampaign(campaign, deps); }
     catch (error) {
-      const detail = error.response?.data?.error;
-      const message = explainMetaRefusal(detail?.error_user_msg || detail?.message || error.message);
+      const detail = metaErrorDetail(error);
+      const message = metaMessage(error);
       // Waiting for funds may take days; any other retryable error gets MAX_DELIVERY_ATTEMPTS tries.
       const attempts = (campaign.deliveryAttempts || 0) + 1;
       const retry = retryableIssue({ ...error, message }) && (fundingIssue(message) || attempts < MAX_DELIVERY_ATTEMPTS);
       await Campaign.updateOne({ _id: campaign._id }, { $set: {
         status: fundingIssue(message) ? 'WAITING_FOR_FUNDS' : 'DELIVERY_ERROR',
-        metaCreateError: message, metaStatusReason: message, deliveryAttempts: attempts,
+        metaCreateError: message, metaErrorDetail: detail, metaStatusReason: message, deliveryAttempts: attempts,
         deliveryJobState: retry ? 'QUEUED' : 'FAILED', nextDeliveryAttemptAt: new Date(Date.now() + 5 * 60000),
       }, $unset: { deliveryJobLease: 1 } });
     } finally { clearInterval(heartbeat); }

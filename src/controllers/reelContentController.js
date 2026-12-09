@@ -62,21 +62,20 @@ const pack = (value, fallback) => {
   const written = Object.keys(src).length > 0;
   const eyebrow = optional(src, "eyebrow", 40);
   const incoming = Array.isArray(src.options) ? src.options.slice(0, 4) : [];
-  const options = (incoming.length ? incoming : fallback.options)
-    .map((row, index) => {
-      const base = fallback.options[index] || { label: "", price: "", offer: "" };
-      const offer = optional(row, "offer", 32);
-      const label = clip(row && row.label, 32);
-      const price = clip(row && row.price, 32);
-      if (!label && !price && !base.label) return null;
-      return {
-        label: label || base.label || `Price ${index + 1}`,
-        price: price || base.price,
-        offer: offer == null ? base.offer || "" : offer,
-      };
-    })
-    .filter((row) => row && row.label && row.price)
-    .slice(0, 4);
+  // The built-in prices stand in only when no price rows were sent. A sent row is used
+  // exactly as typed; saveReelContent refuses a row with a blank label or price.
+  const options = incoming.length
+    ? incoming
+        .map((row) => {
+          const offer = optional(row, "offer", 32);
+          return {
+            label: clip(row && row.label, 32),
+            price: clip(row && row.price, 32),
+            offer: offer == null ? "" : offer,
+          };
+        })
+        .filter((row) => row.label && row.price)
+    : fallback.options.map((row) => ({ label: row.label, price: row.price, offer: row.offer || "" }));
   const priced = options.length ? options : fallback.options;
   return {
     tab: kept(src.tab, fallback.tab, 32),
@@ -108,8 +107,25 @@ exports.getReelContent = async (req, res) => {
   res.json({ success: true, message: "Reel content fetched", data: present(doc) });
 };
 
+const PACK_NAMES = { ugc: "UGC Reel", ai: "AI Reel" };
+
+// A sent price row must have both a label and a price: the app shows rows as typed.
+const blankPriceRow = (body) => {
+  for (const kind of Object.keys(PACK_NAMES)) {
+    const src = body[kind] && typeof body[kind] === "object" ? body[kind] : {};
+    const rows = Array.isArray(src.options) ? src.options.slice(0, 4) : [];
+    const index = rows.findIndex((row) => !clip(row && row.label, 32) || !clip(row && row.price, 32));
+    if (index !== -1) return `${PACK_NAMES[kind]}: price ${index + 1} needs both a label and a price.`;
+  }
+  return null;
+};
+
 exports.saveReelContent = async (req, res) => {
   const body = req.body && typeof req.body === "object" ? req.body : {};
+  const problem = blankPriceRow(body);
+  if (problem) {
+    return res.status(400).json({ success: false, message: problem });
+  }
   const data = present(body);
   const saved = await reelContentModel
     .findOneAndUpdate(

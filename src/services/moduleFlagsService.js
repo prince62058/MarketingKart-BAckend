@@ -31,6 +31,8 @@ function merge(stored) {
     rcs: DEFAULTS.rcs,
     googleAds: DEFAULTS.googleAds,
     messages: { ...DEFAULT_MESSAGES },
+    updatedBy: null,
+    updatedAt: null,
   };
   if (!stored) return out;
   for (const key of MODULES) {
@@ -43,6 +45,9 @@ function merge(stored) {
       }
     }
   }
+  // Who last changed Module Controls, and when.
+  if (typeof stored.updatedBy === "string" && stored.updatedBy) out.updatedBy = stored.updatedBy;
+  if (stored.updatedAt) out.updatedAt = stored.updatedAt;
   return out;
 }
 
@@ -62,9 +67,16 @@ function invalidate() {
   cache = null;
 }
 
+// What customers' apps see: the switches and messages. Who last changed Module Controls,
+// and when, stays on the admin side.
+function forApp(flags) {
+  const { updatedBy, updatedAt, ...live } = flags || {};
+  return live;
+}
+
 function broadcast(flags) {
   if (!global.io) return;
-  global.io.emit("module:flags", flags);
+  global.io.emit("module:flags", forApp(flags));
   logger.info("module:flags broadcast", {
     metaAds: flags.metaAds,
     whatsapp: flags.whatsapp,
@@ -74,51 +86,59 @@ function broadcast(flags) {
   });
 }
 
-async function syncLinkedSettings(flags) {
+async function syncLinkedSettings(flags, changed, admin) {
   // Keep product-specific enabled switches aligned so API guards stay consistent.
-  try {
-    const rcsSettings = require("./rcsSettingsService");
-    await rcsSettings.update({ enabled: Boolean(flags.rcs) }, { name: "module-flags" });
-  } catch (error) {
-    logger.warn(`Could not sync RCS enabled flag: ${error.message}`);
+  // Only a module whose own switch changed here is synced: AI Video and RCS can also be
+  // paused on their own settings pages, and an unrelated write must not turn them back on.
+  if (changed.includes("rcs")) {
+    try {
+      const rcsSettings = require("./rcsSettingsService");
+      await rcsSettings.update({ enabled: Boolean(flags.rcs) }, admin);
+    } catch (error) {
+      logger.warn(`Could not sync RCS enabled flag: ${error.message}`);
+    }
   }
-  try {
-    const aiSettings = require("../modules/aiVideo/aiVideo.settings");
-    await aiSettings.update({ enabled: Boolean(flags.aiVideo) }, { name: "module-flags" });
-  } catch (error) {
-    logger.warn(`Could not sync AI Video enabled flag: ${error.message}`);
+  if (changed.includes("aiVideo")) {
+    try {
+      const aiSettings = require("../modules/aiVideo/aiVideo.settings");
+      await aiSettings.update({ enabled: Boolean(flags.aiVideo) }, admin);
+    } catch (error) {
+      logger.warn(`Could not sync AI Video enabled flag: ${error.message}`);
+    }
   }
 }
 
 async function update(input, admin) {
   const current = await get({ fresh: true });
-  const next = {
-    metaAds: current.metaAds,
-    whatsapp: current.whatsapp,
-    aiVideo: current.aiVideo,
-    rcs: current.rcs,
-    googleAds: current.googleAds,
-    messages: { ...current.messages },
-  };
 
+  // Write only the paths this request sent, so two admins saving at once do not
+  // overwrite each other's flags or messages with a stale copy.
+  const patch = {};
+  const changed = [];
   for (const key of MODULES) {
-    if (typeof input?.[key] === "boolean") next[key] = input[key];
+    if (typeof input?.[key] === "boolean") {
+      patch[key] = input[key];
+      if (input[key] !== current[key]) changed.push(key);
+    }
   }
   if (input?.messages && typeof input.messages === "object") {
     for (const key of MODULES) {
       if (typeof input.messages[key] === "string") {
         const text = input.messages[key].trim().slice(0, 280);
-        next.messages[key] = text || DEFAULT_MESSAGES[key];
+        patch[`messages.${key}`] = text || DEFAULT_MESSAGES[key];
       }
     }
   }
+
+  if (!Object.keys(patch).length) return current;
 
   const saved = await ModuleFlags.findOneAndUpdate(
     { key: "global" },
     {
       $set: {
-        ...next,
+        ...patch,
         updatedBy: (admin && (admin.name || admin.email)) || "admin",
+        updatedAt: new Date(),
       },
     },
     { upsert: true, new: true, setDefaultsOnInsert: true }
@@ -126,7 +146,7 @@ async function update(input, admin) {
 
   invalidate();
   const flags = merge(saved);
-  await syncLinkedSettings(flags);
+  await syncLinkedSettings(flags, changed, admin);
   broadcast(flags);
   return flags;
 }
@@ -150,4 +170,5 @@ module.exports = {
   setModule,
   invalidate,
   broadcast,
+  forApp,
 };

@@ -34,6 +34,7 @@ const whatsappConversionService = require("../services/whatsappConversionService
 const whatsappFlowService = require("../services/whatsappFlowService");
 const whatsappBilling = require("../services/whatsappBillingService");
 const chatbotAccess = require("../services/whatsappChatbotAccess");
+const escapeRegex = require("../helpers/escapeRegex");
 
 const getPhoneVariants = (rawPhone) => {
   const digits = String(rawPhone || "").replace(/\D/g, "");
@@ -881,7 +882,7 @@ exports.getAllLeadsByPagination = async (req, res) => {
   const skip = (page - 1) * limit;
 
   try {
-    const query = search ? { name: new RegExp(search, "i") } : {};
+    const query = search ? { name: new RegExp(escapeRegex(String(search).trim().slice(0, 100)), "i") } : {};
 
     const leads = await leadModel
       .find(query)
@@ -975,7 +976,8 @@ exports.getAllLeadsByPaginationForAdmin = async (req, res) => {
     if (stage && stage !== "ALL") filter.leadStatus = stage;
 
     if (search) {
-      const rx = new RegExp(String(search).trim(), "i");
+      // Escaped so a "+91..." number search matches literally instead of failing as a bad pattern.
+      const rx = new RegExp(escapeRegex(String(search).trim().slice(0, 100)), "i");
       const or = [
         { name: rx },
         { email: rx },
@@ -1168,7 +1170,7 @@ exports.getLeadOfYourBussinessByMemberId = async (req, res) => {
       filter.internalCampiagnId = internalCampaignId;
     }
     if (name) {
-      const searchRegex = new RegExp(name, "i");
+      const searchRegex = new RegExp(escapeRegex(String(name).trim().slice(0, 100)), "i");
       filter.$or = [
       { name: searchRegex },
       { userContactNumber: searchRegex }
@@ -1487,7 +1489,7 @@ exports.getLeadOfYourBusinessByMemberIdExcel = async (req, res) => {
     if (businessId) filter.businessId = businessId;
     if (adId) filter.adId = adId;
     if (name) {
-      const searchRegex = new RegExp(name, "i");
+      const searchRegex = new RegExp(escapeRegex(String(name).trim().slice(0, 100)), "i");
       filter.$or = [
         { name: searchRegex },
         { userContactNumber: searchRegex },

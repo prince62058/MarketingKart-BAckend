@@ -46,6 +46,7 @@ const {
   invalidateCampaignInsights,
   mapWithConcurrency,
 } = require("../helpers/metaInsights");
+const { metaErrorDetail } = require("../helpers/metaError");
 
 /**
  * How a lead is tied back to the campaign that produced it.
@@ -191,6 +192,16 @@ const formatMetaAxiosError = (error) => {
     );
   }
   return error?.message || "Meta API error";
+};
+
+/**
+ * The builders below return Meta's error as a string plus its detail; the Error made from them
+ * keeps that detail so adApprovalService can store Meta's code, title and trace id on the ad.
+ */
+const metaBuildError = (message, detail) => {
+  const err = new Error(message);
+  err.metaErrorDetail = detail || null;
+  return err;
 };
 
 /** Build Click-to-WhatsApp CTA link from a normalized phone (digits with country code). */
@@ -459,6 +470,7 @@ const setMetaObjectStatus = async (objectId, status) => {
     return {
       ok: false,
       error: error.response?.data?.error?.message || error.message,
+      errorDetail: metaErrorDetail(error),
     };
   }
 };
@@ -788,6 +800,7 @@ async function createFacebookCampaign(
   let leadFormId = null;
   let fromName = "";
   let leadFormError = null;
+  let leadFormErrorDetail = null;
   if (adKind === AD_KIND.LEAD_FORM) {
     let check = await getFormId(
       businessData,
@@ -798,6 +811,7 @@ async function createFacebookCampaign(
     leadFormId = check?.leadFormId;
     fromName = check?.fromName;
     leadFormError = check?.error || null;
+    leadFormErrorDetail = check?.errorDetail || null;
   }
 
   const apiUrl = `https://graph.facebook.com/v22.0/${metaAdAccountPath()}/campaigns`;
@@ -841,7 +855,7 @@ async function createFacebookCampaign(
       { new: true },
     );
     console.info("Campaign saved to database:", data[0]);
-    return { data: data[0], leadFormId, leadFormError };
+    return { data: data[0], leadFormId, leadFormError, leadFormErrorDetail };
   } catch (error) {
     await logMetaError({
       businessId: businessData._id,
@@ -849,7 +863,7 @@ async function createFacebookCampaign(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { data: null, leadFormId, error: formatMetaAxiosError(error) };
+    return { data: null, leadFormId, error: formatMetaAxiosError(error), errorDetail: metaErrorDetail(error) };
   }
 }
 
@@ -971,7 +985,7 @@ async function getFormId(businessData, addTypeId, session, internalCampaign) {
       error,
       internalCampaignId: internalCampaign,
     });
-    return { leadFormId: null, fromName: "", error: formatMetaAxiosError(error) };
+    return { leadFormId: null, fromName: "", error: formatMetaAxiosError(error), errorDetail: metaErrorDetail(error) };
   }
 }
 
@@ -1168,7 +1182,7 @@ async function addCreativeImg(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { id: null, hashKey: null, error: formatMetaAxiosError(error) };
+    return { id: null, hashKey: null, error: formatMetaAxiosError(error), errorDetail: metaErrorDetail(error) };
   } finally {
     if (filePath && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
@@ -1470,7 +1484,7 @@ async function addCreativeMultiImg(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { id: null, hashKey: null, error: formatMetaAxiosError(error) };
+    return { id: null, hashKey: null, error: formatMetaAxiosError(error), errorDetail: metaErrorDetail(error) };
   } finally {
     // if (filePath && fs.existsSync(filePath)) {
     //   fs.unlinkSync(filePath);
@@ -1681,7 +1695,7 @@ async function addCreativeVideo(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { id: null, videoId: null, error: formatMetaAxiosError(error) };
+    return { id: null, videoId: null, error: formatMetaAxiosError(error), errorDetail: metaErrorDetail(error) };
   } finally {
     for (const temp of tempFiles) {
       try {
@@ -1801,6 +1815,7 @@ async function createFacebookAdSet(
     return {
       id: null,
       error: formatMetaAxiosError(error),
+      errorDetail: metaErrorDetail(error),
     };
   }
 }
@@ -1842,6 +1857,7 @@ async function createAd(
     return {
       id: null,
       error: formatMetaAxiosError(error),
+      errorDetail: metaErrorDetail(error),
     };
   }
 }
@@ -2227,9 +2243,10 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
     );
 
     if (!externalCampiagnData?.data?.meta_CampaignId) {
-      throw new Error(
+      throw metaBuildError(
         externalCampiagnData?.error ||
           "Meta campaign creation failed. Check ad account permissions and try again.",
+        externalCampiagnData?.errorDetail,
       );
     }
 
@@ -2238,9 +2255,10 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
     // form and no link and failing on "The link field is required" — which
     // says nothing about the permission that actually blocked it.
     if (adKind === AD_KIND.LEAD_FORM && !externalCampiagnData?.leadFormId) {
-      throw new Error(
+      throw metaBuildError(
         externalCampiagnData?.leadFormError ||
           "Meta would not create the Instant Form for this Page. Re-link the Page with the lead-ad permissions and try again.",
+        externalCampiagnData?.leadFormErrorDetail,
       );
     }
 
@@ -2302,9 +2320,10 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
             : null; // Handle unknown types
 
     if (!creativeData?.id) {
-      throw new Error(
+      throw metaBuildError(
         creativeData?.error ||
           "Meta ad creative creation failed. Check media, page permissions, and try again.",
+        creativeData?.errorDetail,
       );
     }
 
@@ -2550,9 +2569,10 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
         );
 
         if (!combinedAdSetId?.id) {
-          throw new Error(
+          throw metaBuildError(
             combinedAdSetId?.error ||
               "Meta ad set creation failed for this campaign.",
+            combinedAdSetId?.errorDetail,
           );
         }
       }
@@ -2593,8 +2613,9 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
         );
 
         if (!adResponse?.id) {
-          throw new Error(
+          throw metaBuildError(
             adResponse?.error || "Meta ad creation failed for this campaign.",
+            adResponse?.errorDetail,
           );
         }
 
@@ -2605,6 +2626,7 @@ async function processAdCreation(input, { approvedCampaignId = null } = {}) {
               mainAdId: adResponse.id,
               metaAdId: adResponse.id,
               metaCreateError: null,
+              metaErrorDetail: null,
             },
           },
           { session },
@@ -2995,6 +3017,7 @@ exports.getAllAdsList = async (req, res) => {
           totalBudget: (addAmount?.totalBudget || 0) || campaign?.totalBudget || 0,
           dailyBudget: campaign?.dailyBudget || 0,
           metaCreateError: campaign?.metaCreateError || null,
+          metaErrorDetail: campaign?.metaErrorDetail || null,
           // What Meta itself says, so the app can show the real reason a
           // campaign is in review, paused or rejected rather than a bare badge.
           metaEffectiveStatus: campaign?.metaEffectiveStatus || null,
@@ -4351,8 +4374,17 @@ exports.updateInternalCampaignStatus = async (req, res) => {
     }
     const patch = { status };
     if (mainAdId) patch.mainAdId = mainAdId;
-
     const metaStatus = META_STATUS_FOR_LIFECYCLE[status];
+    // The same markers pusedAd sets, for the statuses that switch delivery on Meta. byAdmin keeps
+    // the clock in adsRunChecking off a status set by hand, and pausedByAdmin stops the customer
+    // resuming an admin's pause from the app (see adCampaignAccess). A status such as IN_PROGRESS
+    // leaves byAdmin alone, so the clock can still start the ad on its start date.
+    if (metaStatus && (req.authUser || req.user)?.userType === "ADMIN") {
+      patch.byAdmin = true;
+      if (status === "PAUSED") patch.pausedByAdmin = true;
+      if (status === "ACTIVE") patch.pausedByAdmin = false;
+    }
+
     if (metaStatus) {
       const external = existing.externalCampiagnId
         ? await ExternalCampaignsModel.findById(existing.externalCampiagnId)
@@ -4373,6 +4405,7 @@ exports.updateInternalCampaignStatus = async (req, res) => {
           message: existing.metaCreateError
             ? `This campaign was never created on Meta, so there is nothing to activate. Ad creation failed with: ${existing.metaCreateError}`
             : "This campaign was never created on Meta, so there is nothing to activate. Recreate the ad once the Facebook Page is linked with full permissions.",
+          metaErrorDetail: existing.metaErrorDetail || null,
         });
       }
 
@@ -4389,9 +4422,13 @@ exports.updateInternalCampaignStatus = async (req, res) => {
         return res.status(400).json({
           success: false,
           message: `Meta rejected the status change: ${failed.error || "unknown error"}`,
+          metaErrorDetail: failed.errorDetail || null,
         });
       }
-      if (status === "ACTIVE") patch.metaCreateError = null;
+      if (status === "ACTIVE") {
+        patch.metaCreateError = null;
+        patch.metaErrorDetail = null;
+      }
     }
 
     const updatedCampaign = await internalCampaignModel.findByIdAndUpdate(
@@ -4667,7 +4704,7 @@ exports.pusedAd = async (req, res) => {
     const existing = await internalCampaignModel
       .findById(internalCampaignId)
       .select(
-        "facebookAdSetId mainAdId metaAdId externalCampiagnId status metaCreateError",
+        "facebookAdSetId mainAdId metaAdId externalCampiagnId status metaCreateError metaErrorDetail",
       )
       .lean();
 
@@ -4738,6 +4775,7 @@ exports.pusedAd = async (req, res) => {
           message:
             "Cannot activate: Meta ad set/ad IDs missing. Use Link Meta Ad with the Ad ID, or re-create from the app (Lead Form / WhatsApp).",
           metaCreateError: existing.metaCreateError || null,
+          metaErrorDetail: existing.metaErrorDetail || null,
           hint: {
             mainAdId: existing.mainAdId || null,
             facebookAdSetId: existing.facebookAdSetId || null,
@@ -4774,10 +4812,12 @@ exports.pusedAd = async (req, res) => {
           success: false,
           message: failed.error || "Meta status update failed",
           metaCreateError: failed.error || "Meta status update failed",
+          metaErrorDetail: failed.errorDetail || null,
         });
       }
       if (metaStatus === "ACTIVE") {
         patch.metaCreateError = null;
+        patch.metaErrorDetail = null;
       }
     }
 

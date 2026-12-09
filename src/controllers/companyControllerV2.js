@@ -48,6 +48,13 @@ exports.updateCompany = async (req, res) => {
   if (req.body.removeBannerIndex !== undefined) {
     updates._removeBannerIndex = Number(req.body.removeBannerIndex);
   }
+  // Reset Logo / Reset Favicon send an empty value with no file: clear the stored image
+  // so the app and admin fall back to the default artwork.
+  ["logo", "favicon"].forEach((field) => {
+    if (!req.files?.[field] && typeof req.body[field] === "string" && !req.body[field].trim()) {
+      updates[field] = "";
+    }
+  });
 
   if (req.files) {
     if (req.files.logo) {

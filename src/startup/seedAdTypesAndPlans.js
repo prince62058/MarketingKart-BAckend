@@ -11,7 +11,9 @@ function platformBudgets(price, days) {
 
 /**
  * Live Ad Packages catalog — Lead On WhatsApp only.
- * These four replace the old per-objective "Starter Plan" seed that wiped admin edits on every boot.
+ * Insert-only: the objective and these four packages are created together, and only when no
+ * WHATSAPP_MESSAGES objective exists at all. Records that already exist are never changed, deleted
+ * or added to, so admin edits survive every restart.
  */
 const LEAD_ON_WHATSAPP = {
   type: {
@@ -69,7 +71,7 @@ const LEAD_ON_WHATSAPP = {
 
 const CANONICAL_TITLES = LEAD_ON_WHATSAPP.plans.map((p) => p.title);
 
-/** Old seed titles that used to recreate on every server restart. */
+/** Titles of the old per-objective seed. Packages still using them are reported, never removed. */
 const LEGACY_SEED_TITLES = [
   "Starter Plan",
   "Growth Plan (Popular)",
@@ -79,49 +81,56 @@ const LEGACY_SEED_TITLES = [
 
 async function seedAdTypesAndPlans() {
   try {
-    const adTypeDoc = await advertisementModel.findOneAndUpdate(
-      { title: LEAD_ON_WHATSAPP.type.title },
-      { $set: { ...LEAD_ON_WHATSAPP.type, disable: false } },
-      { upsert: true, new: true }
-    );
+    const { type } = LEAD_ON_WHATSAPP;
 
     const legacyCount = await planModel.countDocuments({
       title: { $in: LEGACY_SEED_TITLES },
     });
-    const canonicalCount = await planModel.countDocuments({
-      advertisementTypeId: adTypeDoc._id,
-      title: { $in: CANONICAL_TITLES },
-    });
-    // Remove only the old auto-seeded titles. Packages an admin creates stay,
-    // so a full page of 10 can spill onto page 2 and survive a restart.
     if (legacyCount > 0) {
-      await planModel.deleteMany({ title: { $in: LEGACY_SEED_TITLES } });
+      console.log(
+        `ℹ️ ${legacyCount} Ad Package(s) still use old seed titles (${LEGACY_SEED_TITLES.join(", ")}). Left in place for an admin to review.`
+      );
     }
 
-    if (canonicalCount === CANONICAL_TITLES.length) {
+    // Any objective of this type, enabled or not, means the catalog is set up. An admin may have
+    // renamed it, emptied or moved its packages, or kept an older objective of the type; a restart
+    // must not undo that or add packages next to theirs.
+    if (await advertisementModel.exists({ advertisementType: type.advertisementType })) {
       console.log(
-        "ℹ️ Ad Packages catalog OK. Admin-created packages were left in place."
+        "ℹ️ Ad Packages catalog OK. Existing objectives and packages were left in place."
       );
       return;
     }
 
-    // Upsert the four packages by title (stable ids when names already exist).
+    // A database with no objective of this type (a fresh one): create it with its four packages.
+    // Insert-only upserts, so a second server booting at the same moment changes nothing. timestamps:
+    // false with createdAt/updatedAt in $setOnInsert, so a record found here keeps its updatedAt.
+    const now = new Date();
+    const insertOnly = { upsert: true, new: true, timestamps: false };
+    const adTypeDoc = await advertisementModel.findOneAndUpdate(
+      { advertisementType: type.advertisementType },
+      { $setOnInsert: { ...type, disable: false, createdAt: now, updatedAt: now } },
+      insertOnly
+    );
+
     for (const p of LEAD_ON_WHATSAPP.plans) {
       await planModel.findOneAndUpdate(
         { advertisementTypeId: adTypeDoc._id, title: p.title },
         {
-          $set: {
+          $setOnInsert: {
             ...p,
             advertisementTypeId: adTypeDoc._id,
             disable: false,
+            createdAt: now,
+            updatedAt: now,
           },
         },
-        { upsert: true, new: true }
+        insertOnly
       );
     }
 
     console.log(
-      "✅ Default Ad Packages ensured. Admin-created packages were left in place:",
+      `✅ Created the "${type.title}" objective with its default Ad Packages:`,
       CANONICAL_TITLES.join(", ")
     );
   } catch (error) {

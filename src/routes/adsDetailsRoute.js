@@ -6,7 +6,10 @@ const { authUser, isAdmin, adminOnly } = require("../middlewares/authMidd");
 const { requireBusinessAccess, requireCampaignAccess } = require("../middlewares/businessAccessMidd");
 const asyncHandler = require("../utils/asyncHandler");
 const { requireDeliveryAccess } = require("../middlewares/adCampaignAccess");
-router.post("/ads/review", asyncHandler(authUser), isAdmin, require("../controllers/adApprovalController").review);
+const { requirePermission, staffPermission } = require("../middlewares/adminPermission");
+// Staff need the ADS permission (the panel's /ads and /live-ads pages) for every admin action on ads.
+const manageAds = requirePermission("ADS");
+router.post("/ads/review", asyncHandler(authUser), isAdmin, manageAds, require("../controllers/adApprovalController").review);
 
 // router.post('/adsDetails/addCreativeImg',upload.single('filename'),controller.addCreativeImg)
 
@@ -34,18 +37,19 @@ router.post(
 );
   router.put(
     "/pusedAd",
-    asyncHandler(authUser), asyncHandler(requireDeliveryAccess),
+    // Customers pause and resume their own ads here; an admin caller needs ADS, as on updateInternalCampaignStatus.
+    asyncHandler(authUser), staffPermission("ADS"), asyncHandler(requireDeliveryAccess),
     controller.pusedAd
   );
     router.put(
     "/updateAddAmountInsights",
-    asyncHandler(authUser), isAdmin, asyncHandler(requireDeliveryAccess),
+    asyncHandler(authUser), isAdmin, manageAds, asyncHandler(requireDeliveryAccess),
     controller.updateAddAmountInsights
   );
 // Admin only: the old self-serve renewal charged a client-sent amount. Customers renew through a new ad request.
 router.put(
   "/resetAd",
-    asyncHandler(authUser), isAdmin, asyncHandler(requireDeliveryAccess),
+    asyncHandler(authUser), isAdmin, manageAds, asyncHandler(requireDeliveryAccess),
   controller.resetAd
 );
 router.post(
@@ -74,6 +78,7 @@ router.get(
 router.get(
   "/getAllAdsListByAdmin",
   adminOnly,
+  manageAds,
   controller.getAllAdsListByAdmin
 );
 router.get(
@@ -93,14 +98,14 @@ router.get(
   requireCampaignAccess("query", "internalCampaignId"),
   controller.getAdInsightsReport
 );
-router.post("/scheduleDeliveryOfAdd", asyncHandler(authUser), isAdmin, asyncHandler(requireDeliveryAccess), controller.scheduleDeliveryOfAdd);
+router.post("/scheduleDeliveryOfAdd", asyncHandler(authUser), isAdmin, manageAds, asyncHandler(requireDeliveryAccess), controller.scheduleDeliveryOfAdd);
 
 router.get("/searchTargetArea", asyncHandler(authUser), controller.targetingLocation);
 router.get("/targetingInterest", asyncHandler(authUser), controller.targetingInterest);
 router.get("/adsDetails/syncLiveSpend", asyncHandler(authUser), requireBusinessAccess("query", "businessId"), controller.syncLiveSpend);
 router.get("/forDemoAd", asyncHandler(authUser), controller.forDemoAd);
-router.put("/updateMetaAdsId", asyncHandler(authUser), isAdmin, asyncHandler(requireDeliveryAccess), controller.updateMetaAdsId);
-router.put("/updateInternalCampaignStatus", asyncHandler(authUser), isAdmin, asyncHandler(requireDeliveryAccess), controller.updateInternalCampaignStatus);
+router.put("/updateMetaAdsId", asyncHandler(authUser), isAdmin, manageAds, asyncHandler(requireDeliveryAccess), controller.updateMetaAdsId);
+router.put("/updateInternalCampaignStatus", asyncHandler(authUser), isAdmin, manageAds, asyncHandler(requireDeliveryAccess), controller.updateInternalCampaignStatus);
 router.get("/getMetaAdAccountCampaigns", asyncHandler(authUser), requireBusinessAccess("query", "businessId"), controller.getMetaAdAccountCampaigns);
 // router.get("/getTotalAdsAmount", controller.getTotalAdsAmount);
 module.exports = router;

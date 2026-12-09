@@ -3,10 +3,15 @@ const internalCampiagnModel = require("../models/internalCampiagnModel");
 const businessModel = require("../models/businessModel");
 const leadModel = require("../models/leadModel");
 const AdErrorLog = require("../models/AdErrorLog");
+const ExternalCampaignsModel = require("../models/ExternalCampaignsModel");
 
 const transtionModel = require("../models/transtionModel");
 const crypto = require("crypto");
 const axios = require("axios");
+const mongoose = require("mongoose");
+const escapeRegex = require("../helpers/escapeRegex");
+const { normalizeMobileNumber } = require("../utils/mobileValidetionHandler");
+const { hasPermission } = require("../middlewares/adminPermission");
 const {
   syncCampaignStatuses,
   applyStatusToDocs,
@@ -49,6 +54,12 @@ exports.DashBoardApiAdmin = async (req, res) => {
       "ACTIVE", "PAUSED", "DELETED", "ARCHIVED",
       "IN_REVIEW", "IN_PROGRESS", "COMPLETED", "SCHEDULED",
     ];
+
+    // The dashboard is open to every staff member, but platform revenue belongs to the
+    // TRANSACTION page. Staff without it get the same keys with 0 and revenueHidden: true;
+    // an admin with no staff record (super admin) sees everything, as before.
+    const showRevenue = await hasPermission(req.authUser || req.user, "TRANSACTION");
+    const revenueQuery = (pipeline) => (showRevenue ? transtionModel.aggregate(pipeline) : []);
 
     // Parallelize independent counts and aggregations
     const [
@@ -97,25 +108,25 @@ exports.DashBoardApiAdmin = async (req, res) => {
       ]),
 
       // 4. Total Payment Received
-      transtionModel.aggregate([
+      revenueQuery([
         { $match: { type: "CREDIT" } },
         { $group: { _id: null, total: { $sum: { $toDouble: "$amount" } } } }
       ]),
 
       // 5. Today's Revenue
-      transtionModel.aggregate([
+      revenueQuery([
         { $match: { type: "CREDIT", createdAt: { $gte: today, $lt: tomorrow } } },
         { $group: { _id: null, total: { $sum: { $toDouble: "$amount" } } } }
       ]),
 
       // 6. This Month's Revenue
-      transtionModel.aggregate([
+      revenueQuery([
         { $match: { type: "CREDIT", createdAt: { $gte: monthStart, $lt: monthEnd } } },
         { $group: { _id: null, total: { $sum: { $toDouble: "$amount" } } } }
       ]),
 
       // 7. Last Month's Revenue
-      transtionModel.aggregate([
+      revenueQuery([
         { $match: { type: "CREDIT", createdAt: { $gte: lastMonthStart, $lt: lastMonthEnd } } },
         { $group: { _id: null, total: { $sum: { $toDouble: "$amount" } } } }
       ]),
@@ -177,6 +188,7 @@ exports.DashBoardApiAdmin = async (req, res) => {
       lastMonthRevenue: lastMonthRevenueAgg[0]?.total || 0,
       todayAdsRunCount: todayCounts[3],
       todayAdsCompleteCount: todayCounts[4],
+      ...(showRevenue ? {} : { revenueHidden: true }),
     });
   } catch (error) {
     console.error("DashBoardApiAdmin Error:", error);
@@ -186,11 +198,20 @@ exports.DashBoardApiAdmin = async (req, res) => {
 
 exports.dashBoardGraphsAndCharts = async (req, res) => {
   try {
-    let { year } = req.query;
-    year = Number(year) || new Date().getFullYear();
+    // Months are Indian months: a sign-up at 00:30 IST on 1 March counts in March, not February,
+    // and the year runs from 1 January 00:00 IST.
+    const IST = "Asia/Kolkata";
+    const istYearNow = new Date(Date.now() + 330 * 60 * 1000).getUTCFullYear();
+    let year = Number(req.query.year);
+    if (!Number.isInteger(year) || year < 1970 || year > 9998) year = istYearNow;
 
-    const yearStart = new Date(Date.UTC(year, 0, 1));
-    const yearEnd = new Date(Date.UTC(year + 1, 0, 1));
+    const yearStart = new Date(`${year}-01-01T00:00:00+05:30`);
+    const yearEnd = new Date(`${year + 1}-01-01T00:00:00+05:30`);
+    const monthOfCreatedAt = { $month: { date: "$createdAt", timezone: IST } };
+
+    // Same rule as DashBoardApiAdmin: the monthly revenue line is the TRANSACTION page's data, so
+    // staff without it get revenueArr as twelve zeros and revenueHidden: true.
+    const showRevenue = await hasPermission(req.authUser || req.user, "TRANSACTION");
 
     const months = [
       "January", "February", "March", "April", "May", "June",
@@ -208,7 +229,7 @@ exports.dashBoardGraphsAndCharts = async (req, res) => {
         },
         {
           $group: {
-            _id: { $month: "$createdAt" },
+            _id: monthOfCreatedAt,
             count: { $sum: 1 }
           }
         }
@@ -226,7 +247,7 @@ exports.dashBoardGraphsAndCharts = async (req, res) => {
         },
         {
           $group: {
-            _id: { $month: "$createdAt" },
+            _id: monthOfCreatedAt,
             total: { $sum: { $toDouble: `$${sumField}` } }
           }
         }
@@ -249,12 +270,12 @@ exports.dashBoardGraphsAndCharts = async (req, res) => {
       getMonthlyCounts(businessModel),
       getMonthlyCounts(leadModel),
       getMonthlyCounts(transtionModel),
-      getMonthlySums(transtionModel, { type: "CREDIT" }),
+      showRevenue ? getMonthlySums(transtionModel, { type: "CREDIT" }) : [],
       internalCampiagnModel.aggregate([
         { $match: { createdAt: { $gte: yearStart, $lt: yearEnd } } },
         {
           $group: {
-            _id: { month: { $month: "$createdAt" }, addTypeId: "$addTypeId" },
+            _id: { month: monthOfCreatedAt, addTypeId: "$addTypeId" },
             count: { $sum: 1 }
           }
         }
@@ -305,6 +326,7 @@ exports.dashBoardGraphsAndCharts = async (req, res) => {
       revenueArr,
       transactionCountArr,
       adsTypeWiseArr,
+      ...(showRevenue ? {} : { revenueHidden: true }),
     });
 
   } catch (error) {
@@ -404,16 +426,23 @@ exports.userListForAdmin = async (req, res) => {
 
 exports.adListForAdmin = async (req, res) => {
   try {
-    const { status, page = 1, limit = 20, search, addTypeId } = req.query;
+    const { status, page = 1, limit = 20, search, addTypeId, sync, sortBy } = req.query;
     let query = {};
 
     if (status) query.status = status;
     if (addTypeId) query.addTypeId = addTypeId;
     if (search) query.title = new RegExp(require("../helpers/escapeRegex")(String(search).slice(0, 100)), "i");
 
+    // Opt-in for small widgets such as "Top Performing Ads" (limit=5&sortBy=totalLeads&sync=0):
+    // the best ads by leads, straight from the database, without a Meta call per ad.
+    // Without these params the list behaves as it always has.
+    const byLeads = sortBy === "totalLeads";
+    const skipMetaSync = sync === "0" || sync === "false";
+
     const skip = (page - 1) * limit;
 
-    // Sort ACTIVE ads first, then by createdAt descending
+    // Pages are cut on fields this request never rewrites. Sorting on status here let the status
+    // sync below move an ad between pages, so paging past the first page repeated or skipped ads.
     let data = await internalCampiagnModel
       .find(query)
       // Performance columns come from here — without them the admin Ads list
@@ -422,7 +451,8 @@ exports.adListForAdmin = async (req, res) => {
         // metaCreateError carries Meta's own words for why an ad never got
         // built. It was written on every failure and then selected nowhere, so
         // DELIVERY_ERROR reached the admin as a bare red badge.
-        "approvalStatus deliveryJobState paymentStatus chargedAmount rejectionReason refundedAt status addTypeId businessId title pageName fromName caption destinationUrl targetArea image thambnail createdAt instaBudget facebookBudget totalBudget dailyBudget mainAdId spendAmount totalLeads totalFirstReplies totalReach totalImpression totalClicks metaCreateError metaStatusReason metaPrebuildState metaPrebuiltAt",
+        // metaErrorDetail is the structured Meta error behind metaCreateError.
+        "approvalStatus deliveryJobState paymentStatus chargedAmount rejectionReason refundedAt status addTypeId businessId title pageName fromName caption destinationUrl targetArea image thambnail createdAt instaBudget facebookBudget totalBudget dailyBudget mainAdId spendAmount totalLeads totalFirstReplies totalReach totalImpression totalClicks metaCreateError metaStatusReason metaPrebuildState metaPrebuiltAt metaErrorDetail",
       )
       .populate("addTypeId", "title")
       .populate({
@@ -430,10 +460,7 @@ exports.adListForAdmin = async (req, res) => {
         select: "businessName userId",
         populate: { path: "userId", select: "name email mobile phone" },
       })
-      .sort({ 
-        status: 1,  // ACTIVE comes first alphabetically
-        createdAt: -1 
-      })
+      .sort(byLeads ? { totalLeads: -1, _id: -1 } : { createdAt: -1, _id: -1 })
       .skip(skip)
       .limit(Number(limit));
 
@@ -450,19 +477,22 @@ exports.adListForAdmin = async (req, res) => {
       'DELIVERY_ERROR': 4,
     };
 
-    data = data.sort((a, b) => {
-      const pA = statusPriority[a.status] ?? 5;
-      const pB = statusPriority[b.status] ?? 5;
-      if (pA !== pB) return pA - pB;
-      return new Date(b.createdAt) - new Date(a.createdAt);
-    });
+    // Ranked by leads, the page keeps the database order.
+    if (!byLeads) {
+      data = data.sort((a, b) => {
+        const pA = statusPriority[a.status] ?? 5;
+        const pB = statusPriority[b.status] ?? 5;
+        if (pA !== pB) return pA - pB;
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      });
+    }
 
     // One shared reading of Meta's truth — the same mapping the app's list uses,
     // so admin and advertiser never disagree about whether an ad is live.
-    const statusResults = await syncCampaignStatuses(data);
+    const statusResults = skipMetaSync ? new Map() : await syncCampaignStatuses(data);
     if (statusResults.size) {
       applyStatusToDocs(data, statusResults);
-      data = data.sort((a, b) => {
+      if (!byLeads) data = data.sort((a, b) => {
         const pA = statusPriority[a._doc?.status || a.status] ?? 5;
         const pB = statusPriority[b._doc?.status || b.status] ?? 5;
         if (pA !== pB) return pA - pB;
@@ -496,10 +526,23 @@ exports.getUnlinkedMetaCampaigns = async (req, res) => {
     const token = process.env.systemUserAccessToken;
     const adAccountId = process.env.adAccountId || "1066150309285362";
 
-    // 1. Find all mainAdIds / campaignIds already tracked in our DB
-    const linked = await internalCampiagnModel.find({}).select("mainAdId campaignId").lean();
-    const linkedIds = new Set(
-      linked.flatMap(c => [c.mainAdId, c.campaignId]).filter(Boolean).map(String),
+    // 1. Find every Meta campaign and ad already tracked in our DB. Campaign ids live on
+    // hand-linked campaigns (campaignId) and, for app campaigns, on the external campaign
+    // (meta_CampaignId); ad ids live in mainAdId / metaAdId. Campaign ids and ad ids are kept
+    // apart: comparing Meta campaign ids against ad ids let linked app campaigns show as unlinked.
+    const tracked = () => ({ $nin: [null, ""] });
+    const [linked, external] = await Promise.all([
+      internalCampiagnModel
+        .find({ $or: [{ campaignId: tracked() }, { mainAdId: tracked() }, { metaAdId: tracked() }] })
+        .select("+campaignId mainAdId metaAdId")
+        .lean(),
+      ExternalCampaignsModel.find({ meta_CampaignId: tracked() }).select("meta_CampaignId").lean(),
+    ]);
+    const linkedCampaignIds = new Set(
+      [...linked.map(c => c.campaignId), ...external.map(e => e.meta_CampaignId)].filter(Boolean).map(String),
+    );
+    const linkedAdIds = new Set(
+      linked.flatMap(c => [c.mainAdId, c.metaAdId]).filter(Boolean).map(String),
     );
 
     // 2. Fetch all campaigns from Meta
@@ -525,9 +568,14 @@ exports.getUnlinkedMetaCampaigns = async (req, res) => {
       adsByCampaign[ad.campaign_id].push(ad);
     });
 
-    // 4. Filter out already-linked campaigns and attach ads
+    // 4. Filter out already-linked campaigns and attach ads. A campaign is linked when its own
+    // id is tracked or any of its ads is (older rows may hold a campaign id in mainAdId).
     const unlinked = (cRes.data?.data || [])
-      .filter(c => !linkedIds.has(c.id))
+      .filter(c => {
+        const id = String(c.id);
+        if (linkedCampaignIds.has(id) || linkedAdIds.has(id)) return false;
+        return !(adsByCampaign[c.id] || []).some(ad => linkedAdIds.has(String(ad.id)));
+      })
       .map(c => {
         const ads = adsByCampaign[c.id] || [];
         const primaryAd = ads[0];
@@ -555,49 +603,141 @@ exports.getUnlinkedMetaCampaigns = async (req, res) => {
   }
 };
 
+// Statuses a link refresh leaves alone: the ad is finished, or an admin refused it here.
+const LINK_KEEPS_STATUS = new Set(["COMPLETED", "DELETED", "ARCHIVED", "ADMIN_REJECTED"]);
+
+const LINK_META_STATUS_MAP = {
+  ACTIVE: "ACTIVE", PAUSED: "PAUSED", ADSET_PAUSED: "PAUSED",
+  CAMPAIGN_PAUSED: "PAUSED", IN_PROCESS: "IN_REVIEW", PENDING_REVIEW: "IN_REVIEW",
+  DISAPPROVED: "REJECTED", WITH_ISSUES: "DELIVERY_ERROR",
+};
+
+// Meta ids are digit strings. Returns null when absent and undefined when malformed, so an object,
+// "me" or a Graph path never reaches a query filter or a Graph URL.
+const readMetaId = (value) => {
+  if (value === undefined || value === null || value === "") return null;
+  const text = String(value).trim();
+  return /^\d{1,30}$/.test(text) ? text : undefined;
+};
+
+const findLinkBusinesses = (filter) =>
+  businessModel
+    .find({ ...filter, disable: { $ne: true } })
+    .select("_id businessName businessContact")
+    .limit(10)
+    .setOptions({ strictQuery: "throw" })
+    .lean();
+
+/**
+ * Picks the business a hand-linked Meta campaign belongs to, and never guesses. A businessId wins;
+ * then the phone (the business contact or WhatsApp number, else the businesses of the account with
+ * that mobile); then the exact business name. Several matches, or none, go back to the admin.
+ * Returns { business } (null when no business was named) or { status, message, candidates? }.
+ */
+const resolveLinkBusiness = async ({ businessId, businessPhone, businessName }) => {
+  if (businessId !== undefined && businessId !== null && businessId !== "") {
+    if (!mongoose.isValidObjectId(businessId)) return { status: 400, message: "businessId is not valid" };
+    const [business] = await findLinkBusinesses({ _id: businessId });
+    return business ? { business } : { status: 404, message: "Business not found" };
+  }
+
+  const phone = businessPhone === undefined || businessPhone === null ? "" : String(businessPhone).trim();
+  const name = typeof businessName === "string" ? businessName.trim() : "";
+  if (!phone && !name) return { business: null };
+
+  let matches = [];
+  if (phone) {
+    const digits = phone.replace(/\D/g, "");
+    const d10 = normalizeMobileNumber(digits) || (digits.length > 10 ? Number(digits.slice(-10)) : null);
+    if (!d10) return { status: 400, message: "Enter a valid 10-digit business phone" };
+    // businessContact and whatsappNumber are Numbers, stored with or without the 91 prefix.
+    const numbers = [d10, Number(`91${d10}`)];
+    matches = await findLinkBusinesses({
+      $or: [{ businessContact: { $in: numbers } }, { whatsappNumber: { $in: numbers } }],
+    });
+    if (!matches.length) {
+      const owners = await userModel.find({ mobile: d10 }).select("_id").limit(5).lean();
+      if (owners.length) matches = await findLinkBusinesses({ userId: { $in: owners.map((u) => u._id) } });
+    }
+    // A name sent with the phone narrows several matches down.
+    if (matches.length > 1 && name) {
+      const named = matches.filter((b) => String(b.businessName || "").trim().toLowerCase() === name.toLowerCase());
+      if (named.length) matches = named;
+    }
+  }
+  if (!matches.length && name) {
+    matches = await findLinkBusinesses({ businessName: { $regex: `^${escapeRegex(name, 200)}$`, $options: "i" } });
+  }
+
+  if (matches.length === 1) return { business: matches[0] };
+  if (matches.length > 1) {
+    return {
+      status: 409,
+      message: "More than one business matches. Send the businessId of the right one.",
+      candidates: matches.map((b) => ({ _id: b._id, businessName: b.businessName, businessContact: b.businessContact })),
+    };
+  }
+  return { status: 404, message: "Business not found" };
+};
+
 /**
  * Link a Meta Campaign / Ad ID to an internal campaign record.
- * Body: { metaCampaignId, metaAdId, businessPhone?, businessName?, pageName? }
+ * Body: { metaCampaignId, metaAdId, businessId?, businessPhone?, businessName?, pageName? }
  */
 exports.linkMetaAdToCampaign = async (req, res) => {
   try {
-    const { metaCampaignId, metaAdId, businessPhone, businessName, pageName } = req.body;
+    const { businessName, pageName } = req.body;
+    const metaCampaignId = readMetaId(req.body.metaCampaignId);
+    const metaAdId = readMetaId(req.body.metaAdId);
 
+    if (metaCampaignId === undefined || metaAdId === undefined) {
+      return res.status(400).json({ success: false, message: "Meta campaign and ad IDs are numbers only" });
+    }
     if (!metaCampaignId && !metaAdId) {
       return res.status(400).json({ success: false, message: "metaCampaignId or metaAdId is required" });
     }
 
     const token = process.env.systemUserAccessToken;
 
-    // 1. Resolve business (optional)
-    let bizDoc = null;
-    if (businessPhone) {
-      const mobile = businessPhone.replace(/\D/g, "");
-      bizDoc = await businessModel.findOne({ mobile: { $regex: require("../helpers/escapeRegex")(mobile.slice(-10)) } }).lean();
+    // 1. Resolve the business (optional) before anything is fetched or written. A phone or name
+    // that matches no business, or several, is answered here; it is never linked to a guess.
+    const resolved = await resolveLinkBusiness(req.body);
+    if (resolved.status) {
+      return res.status(resolved.status).json({
+        success: false,
+        message: resolved.message,
+        ...(resolved.candidates ? { candidates: resolved.candidates } : {}),
+      });
     }
-    if (!bizDoc && businessName) {
-      bizDoc = await businessModel.findOne({ businessName: { $regex: require("../helpers/escapeRegex")(businessName), $options: "i" } }).lean();
-    }
+    const bizDoc = resolved.business;
 
-    // 2. Fetch campaign info from Meta
-    let campaignInfo = { name: businessName || "Linked Campaign", status: "PAUSED", daily_budget: "0", lifetime_budget: "0" };
-    try {
-      if (metaCampaignId) {
-        const cRes = await axios.get(`https://graph.facebook.com/v21.0/${metaCampaignId}`, {
-          params: { access_token: token, fields: "name,status,effective_status,daily_budget,lifetime_budget,created_time,objective" },
-        });
-        campaignInfo = { ...campaignInfo, ...cRes.data };
-      }
-    } catch (e) { /* keep default */ }
-
-    // 3. Fetch ad info
+    // 2. Fetch ad info
     let adInfo = {};
     try {
       if (metaAdId) {
         const aRes = await axios.get(`https://graph.facebook.com/v21.0/${metaAdId}`, {
           params: { access_token: token, fields: "name,status,effective_status,campaign_id,creative{image_url,thumbnail_url,title,body}" },
         });
-        adInfo = aRes.data;
+        adInfo = aRes.data || {};
+      }
+    } catch (e) { /* keep default */ }
+
+    // The ad names its campaign: a link by ad id alone still records the campaign, and a campaign
+    // id that does not hold the ad is refused instead of being stored against it.
+    const adCampaignId = adInfo?.campaign_id ? String(adInfo.campaign_id) : null;
+    if (metaCampaignId && adCampaignId && adCampaignId !== metaCampaignId) {
+      return res.status(400).json({ success: false, message: "This Meta ad is not in that Meta campaign" });
+    }
+    const linkCampaignId = metaCampaignId || adCampaignId;
+
+    // 3. Fetch campaign info from Meta
+    let campaignInfo = { name: businessName || "Linked Campaign", daily_budget: "0", lifetime_budget: "0" };
+    try {
+      if (linkCampaignId) {
+        const cRes = await axios.get(`https://graph.facebook.com/v21.0/${linkCampaignId}`, {
+          params: { access_token: token, fields: "name,status,effective_status,daily_budget,lifetime_budget,created_time,objective" },
+        });
+        campaignInfo = { ...campaignInfo, ...cRes.data };
       }
     } catch (e) { /* keep default */ }
 
@@ -624,14 +764,71 @@ exports.linkMetaAdToCampaign = async (req, res) => {
       }
     } catch (e) { /* keep default */ }
 
-    // 5. Map status
-    const META_STATUS_MAP = {
-      ACTIVE: "ACTIVE", PAUSED: "PAUSED", ADSET_PAUSED: "PAUSED",
-      CAMPAIGN_PAUSED: "PAUSED", IN_PROCESS: "IN_REVIEW", PENDING_REVIEW: "IN_REVIEW",
-      DISAPPROVED: "REJECTED", WITH_ISSUES: "DELIVERY_ERROR",
-    };
-    const metaStatus = campaignInfo.effective_status || campaignInfo.status || "PAUSED";
-    const status = META_STATUS_MAP[metaStatus] || "PAUSED";
+    // 5. Map status. metaStatus stays null when Meta told us nothing.
+    const metaStatus =
+      campaignInfo.effective_status || campaignInfo.status || adInfo?.effective_status || adInfo?.status || null;
+    const status = LINK_META_STATUS_MAP[metaStatus] || "PAUSED";
+
+    // 6. Find the campaign this Meta campaign or ad is already on. Only real schema paths go into
+    // the filter, and strictQuery "throw" turns an unknown path into an error: a stripped path used
+    // to leave {} and match (then overwrite) the oldest campaign in the database.
+    const orConditions = [];
+    if (linkCampaignId) {
+      orConditions.push({ campaignId: linkCampaignId });
+      const externals = await ExternalCampaignsModel.find({ meta_CampaignId: linkCampaignId })
+        .select("_id")
+        .setOptions({ strictQuery: "throw" })
+        .lean();
+      if (externals.length) orConditions.push({ externalCampiagnId: { $in: externals.map((e) => e._id) } });
+    }
+    if (metaAdId) orConditions.push({ mainAdId: metaAdId }, { metaAdId });
+    if (!orConditions.length) {
+      return res.status(400).json({ success: false, message: "metaCampaignId or metaAdId is required" });
+    }
+
+    const matches = await internalCampiagnModel
+      .find({ $or: orConditions })
+      .select("+campaignId title status approvalStatus externalCampiagnId addTypeId businessId mainAdId metaAdId pausedByAdmin")
+      .limit(5)
+      .setOptions({ strictQuery: "throw" })
+      .lean();
+    if (matches.length > 1) {
+      return res.status(409).json({
+        success: false,
+        message: "This Meta campaign or ad is already on more than one campaign. Fix those campaigns before linking again.",
+        matches: matches.map((c) => ({ _id: c._id, title: c.title, status: c.status })),
+      });
+    }
+
+    const existing = matches[0];
+    if (existing) {
+      const isAppCampaign = Boolean(existing.approvalStatus || existing.externalCampiagnId || existing.addTypeId);
+      if (isAppCampaign && bizDoc && String(existing.businessId || "") !== String(bizDoc._id)) {
+        return res.status(409).json({ success: false, message: "This Meta ad already belongs to an app campaign" });
+      }
+      if (existing.approvalStatus) return res.status(409).json({ success: false, message: "Use the approval workflow for paid app campaigns" });
+
+      // A refresh writes only what Meta owns: ids, status and metrics. The owner, destination,
+      // targeting and ad type stay as they are, and nothing is ever cleared.
+      const patch = { metaStatusSyncedAt: new Date(), ...insights };
+      if (metaStatus) patch.metaEffectiveStatus = metaStatus;
+      if (linkCampaignId) patch.campaignId = linkCampaignId;
+      // An app campaign keeps the ad it built; a hand-linked one follows the ad sent here.
+      if (metaAdId && (!isAppCampaign || !(existing.mainAdId || existing.metaAdId))) {
+        patch.mainAdId = metaAdId;
+        patch.metaAdId = metaAdId;
+      }
+      if (LINK_META_STATUS_MAP[metaStatus] && !existing.pausedByAdmin && !LINK_KEEPS_STATUS.has(existing.status)) {
+        patch.status = LINK_META_STATUS_MAP[metaStatus];
+      }
+      // Linking a hand-linked campaign again with a business is how a wrong owner gets fixed.
+      if (bizDoc && !isAppCampaign) patch.businessId = bizDoc._id;
+
+      const refreshed = await internalCampiagnModel
+        .findByIdAndUpdate(existing._id, { $set: patch }, { new: true })
+        .select("+campaignId");
+      return res.status(200).json({ success: true, message: "Campaign already linked – data refreshed", data: refreshed });
+    }
 
     const budget = campaignInfo.lifetime_budget
       ? parseInt(campaignInfo.lifetime_budget) / 100
@@ -647,7 +844,8 @@ exports.linkMetaAdToCampaign = async (req, res) => {
       dailyBudget: budget,
       status,
       mainAdId: metaAdId || null,
-      campaignId: metaCampaignId || null,
+      ...(metaAdId ? { metaAdId } : {}),
+      campaignId: linkCampaignId || null,
       image: imageUrl ? [imageUrl] : [],
       thambnail: imageUrl,
       caption: adInfo?.creative?.body || "",
@@ -659,19 +857,6 @@ exports.linkMetaAdToCampaign = async (req, res) => {
       createdAt: campaignInfo.created_time ? new Date(campaignInfo.created_time) : new Date(),
       ...insights,
     };
-
-    // Prevent duplicate linking
-    const orConditions = [];
-    if (metaAdId) orConditions.push({ mainAdId: metaAdId });
-    if (metaCampaignId) orConditions.push({ campaignId: metaCampaignId });
-
-    const existing = await internalCampiagnModel.findOne({ $or: orConditions });
-    if (existing) {
-      if (existing.approvalStatus) return res.status(409).json({ success: false, message: "Use the approval workflow for paid app campaigns" });
-      Object.assign(existing, doc);
-      await existing.save();
-      return res.status(200).json({ success: true, message: "Campaign already linked – data refreshed", data: existing });
-    }
 
     const newCampaign = await internalCampiagnModel.create(doc);
     return res.status(201).json({ success: true, message: "Meta campaign linked successfully", data: newCampaign });
@@ -1079,6 +1264,42 @@ exports.updateMetaToken = async (req, res) => {
 };
 
 // ─── Live Ads Status (Real-time from Meta) ──────────────────────────────────
+// Ads Live Ads never asks Meta about: the ad is over, refused, or held on our side for money.
+const LIVE_ADS_NO_META = new Set(["COMPLETED", "REJECTED", "ADMIN_REJECTED", "DELETED", "ARCHIVED", "WAITING_FOR_FUNDS"]);
+const LIVE_ADS_CHUNK = 5;
+const LIVE_ADS_META_TIMEOUT_MS = 8000;
+// The panel polls every 30 s; past this no new chunk starts and the remaining rows show their
+// stored status for this poll.
+const LIVE_ADS_META_BUDGET_MS = 15000;
+
+const readTodayMetrics = async (adId, token) => {
+  try {
+    const { data } = await axios.get(`https://graph.facebook.com/v22.0/${adId}/insights`, {
+      params: { date_preset: "today", fields: "reach,impressions,clicks,spend,actions", access_token: token },
+      timeout: LIVE_ADS_META_TIMEOUT_MS,
+    });
+    const insight = data?.data?.[0] || {};
+    const actions = insight.actions || [];
+    const leadsAction = actions.find(
+      (a) =>
+        a.action_type === "onsite_conversion.messaging_first_reply" ||
+        a.action_type === "offsite_conversion.fb_pixel_lead" ||
+        a.action_type === "click_to_call_call_confirm" ||
+        a.action_type === "lead"
+    );
+    return {
+      reach: parseInt(insight.reach || 0, 10),
+      impressions: parseInt(insight.impressions || 0, 10),
+      clicks: parseInt(insight.clicks || 0, 10),
+      spend: parseFloat(insight.spend || 0),
+      leads: parseInt(leadsAction?.value || 0, 10),
+    };
+  } catch (err) {
+    // Individual ad fetch failed — skip
+    return null;
+  }
+};
+
 exports.liveAdsStatus = async (req, res) => {
   try {
     const token = process.env.systemUserAccessToken;
@@ -1088,84 +1309,50 @@ exports.liveAdsStatus = async (req, res) => {
       .find({})
       .select(
         "approvalStatus deliveryJobState paymentStatus chargedAmount rejectionReason refundedAt status addTypeId businessId title pageName image thambnail createdAt " +
-        "instaBudget facebookBudget totalBudget mainAdId spendAmount startDate endDate dailyBudget"
+        "instaBudget facebookBudget totalBudget mainAdId metaAdId spendAmount startDate endDate dailyBudget"
       )
       .populate("addTypeId", "title")
       .populate("businessId", "businessName userId")
       .sort({ createdAt: -1 })
       .lean();
 
-    const statusMap = {
-      ACTIVE: "ACTIVE",
-      PAUSED: "PAUSED",
-      DELETED: "COMPLETED",
-      ARCHIVED: "COMPLETED",
-      IN_PROCESS: "PREPARING",
-      WITH_ISSUES: "DELIVERY_ERROR",
-      CAMPAIGN_PAUSED: "PAUSED",
-      ADSET_PAUSED: "PAUSED",
-      PENDING_REVIEW: "IN_REVIEW",
-      DISAPPROVED: "DELIVERY_ERROR",
-      PREAPPROVED: "PREPARING",
-      PENDING_BILLING_INFO: "PREPARING",
-    };
-
-    // Fetch live data from Meta for ads that have mainAdId
-    const adsWithMeta = allAds.filter((ad) => ad.mainAdId);
+    // Meta is read only for ads that can still change: not finished, refused or waiting for money,
+    // and not still in the approval queue (those are built paused and have nothing to report).
+    // Five at a time, each call with a timeout, so a poll never fans out over every ad ever made.
+    // Statuses go through the shared syncCampaignStatuses, the same mapping as the Ads list and the
+    // app; it leaves completed and in-approval ads alone and writes only what moved, so an admin's
+    // "Complete" is never undone here.
+    const liveTargets = token
+      ? allAds.filter(
+          (ad) =>
+            (ad.mainAdId || ad.metaAdId) &&
+            !LIVE_ADS_NO_META.has(ad.status) &&
+            (!ad.approvalStatus || (ad.approvalStatus === "APPROVED" && ad.deliveryJobState === "DONE"))
+        )
+      : [];
+    // Running ads first, so they are the ones read if the time budget runs out (sort is stable,
+    // newest first within each group).
+    liveTargets.sort((a, b) => (a.status === "ACTIVE" ? 0 : 1) - (b.status === "ACTIVE" ? 0 : 1));
     const metaResults = {};
+    const deadline = Date.now() + LIVE_ADS_META_BUDGET_MS;
 
-    if (adsWithMeta.length > 0 && token) {
-      const results = await Promise.allSettled(
-        adsWithMeta.map(async (ad) => {
-          try {
-            // Fetch status + insights in parallel
-            const [statusRes, insightRes] = await Promise.all([
-              axios.get(
-                `https://graph.facebook.com/v22.0/${ad.mainAdId}?fields=effective_status,name&access_token=${token}`
-              ),
-              axios
-                .get(
-                  `https://graph.facebook.com/v22.0/${ad.mainAdId}/insights?date_preset=today&fields=reach,impressions,clicks,spend,actions&access_token=${token}`
-                )
-                .catch(() => ({ data: { data: [] } })),
-            ]);
-
-            const metaStatus = statusRes.data?.effective_status;
-            const insight = insightRes.data?.data?.[0] || {};
-            const actions = insight.actions || [];
-            const leadsAction = actions.find(
-              (a) =>
-                a.action_type === "onsite_conversion.messaging_first_reply" ||
-                a.action_type === "offsite_conversion.fb_pixel_lead" ||
-                a.action_type === "click_to_call_call_confirm" ||
-                a.action_type === "lead"
-            );
-
-            metaResults[ad._id.toString()] = {
-              metaStatus: metaStatus || null,
-              mappedStatus: statusMap[metaStatus] || null,
-              todayMetrics: {
-                reach: parseInt(insight.reach || 0, 10),
-                impressions: parseInt(insight.impressions || 0, 10),
-                clicks: parseInt(insight.clicks || 0, 10),
-                spend: parseFloat(insight.spend || 0),
-                leads: parseInt(leadsAction?.value || 0, 10),
-              },
-              lastSyncedAt: new Date().toISOString(),
-            };
-
-            // Auto-sync DB status if different
-            const mapped = statusMap[metaStatus];
-            if (mapped && mapped !== ad.status) {
-              await internalCampiagnModel.findByIdAndUpdate(ad._id, {
-                $set: { status: mapped },
-              });
-            }
-          } catch (err) {
-            // Individual ad fetch failed — skip
-          }
-        })
-      );
+    for (let i = 0; i < liveTargets.length && Date.now() < deadline; i += LIVE_ADS_CHUNK) {
+      const chunk = liveTargets.slice(i, i + LIVE_ADS_CHUNK);
+      const [statuses, metrics] = await Promise.all([
+        syncCampaignStatuses(chunk).catch(() => new Map()),
+        Promise.all(chunk.map((ad) => readTodayMetrics(ad.mainAdId || ad.metaAdId, token))),
+      ]);
+      chunk.forEach((ad, index) => {
+        const synced = statuses.get(String(ad._id));
+        const todayMetrics = metrics[index];
+        if (!synced && !todayMetrics) return;
+        metaResults[ad._id.toString()] = {
+          metaStatus: synced?.metaEffectiveStatus || null,
+          mappedStatus: synced?.status || null,
+          todayMetrics,
+          lastSyncedAt: new Date().toISOString(),
+        };
+      });
     }
 
     // Build enriched ads list
@@ -1190,7 +1377,7 @@ exports.liveAdsStatus = async (req, res) => {
         dbStatus: ad.status,
         liveStatus: liveStatus,
         metaStatus: meta?.metaStatus || null,
-        hasMetaId: !!ad.mainAdId,
+        hasMetaId: !!(ad.mainAdId || ad.metaAdId),
         todayMetrics: meta?.todayMetrics || {
           reach: 0,
           impressions: 0,
@@ -1208,10 +1395,14 @@ exports.liveAdsStatus = async (req, res) => {
       PREPARING: 1,
       IN_PROGRESS: 1,
       IN_REVIEW: 1,
+      PENDING_APPROVAL: 1,
       SCHEDULED: 2,
+      WAITING_FOR_FUNDS: 2,
       PAUSED: 3,
       COMPLETED: 4,
       DELIVERY_ERROR: 5,
+      REJECTED: 5,
+      ADMIN_REJECTED: 5,
     };
 
     enrichedAds.sort((a, b) => {
@@ -1231,6 +1422,10 @@ exports.liveAdsStatus = async (req, res) => {
       COMPLETED: 0,
       SCHEDULED: 0,
       DELIVERY_ERROR: 0,
+      REJECTED: 0,
+      WAITING_FOR_FUNDS: 0,
+      PENDING_APPROVAL: 0,
+      ADMIN_REJECTED: 0,
       TOTAL: enrichedAds.length,
     };
 
