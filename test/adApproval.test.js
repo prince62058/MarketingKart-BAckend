@@ -260,3 +260,12 @@ test('worker: a prebuild Meta refuses stays pending with the reason shown to the
   assert.equal(c.metaPrebuildState,'FAILED');assert.equal(c.metaCreateError,'(#100) Invalid image');
   assert.equal(c.approvalStatus,'PENDING');assert.equal(c.status,'PENDING_APPROVAL');assert.equal(c.refundedAt,undefined);
 });
+test('Meta refusals the owner must fix are explained; Build again requeues only a waiting, unbuilt request',async()=>{
+  assert.match(service.explainMetaRefusal('Campaign creation failed:This WhatsApp phone number is not linked to your account'),/not connected to its Facebook Page/);
+  assert.match(service.explainMetaRefusal('To create posts for Page 1, contact an admin to get permission for Advertiser role or higher.'),/Advertiser access/);
+  assert.equal(service.explainMetaRefusal('(#100) Invalid image'),'(#100) Invalid image');
+  const c=await Campaign.findOne({submissionKey:'wallet_worker_fail'});
+  const again=await service.retryPrebuild(c._id);assert.equal(again.metaPrebuildState,'QUEUED');assert.equal(again.metaPrebuildAttempts,0);
+  const built=await Campaign.findOne({submissionKey:'wallet_prebuild'});
+  await assert.rejects(service.retryPrebuild(built._id),/not on Meta yet/);
+});

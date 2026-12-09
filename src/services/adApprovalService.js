@@ -16,8 +16,20 @@ const LEASE_MS = 15 * 60000;
 const metaAuth = () => ({ headers: { Authorization: `Bearer ${process.env.systemUserAccessToken}` }, timeout: 20000 });
 const metaMessage = error => {
   const detail = error?.response?.data?.error;
-  return detail?.error_user_msg || detail?.message || error?.message || 'Meta request failed';
+  return explainMetaRefusal(detail?.error_user_msg || detail?.message || error?.message || 'Meta request failed');
 };
+// Meta's refusals that the owner or the customer has to fix outside this app, in words that say
+// what to do. Anything else keeps Meta's own message.
+function explainMetaRefusal(message) {
+  const text = String(message || '');
+  if (/whatsapp/i.test(text) && /not linked|not connected/i.test(text)) {
+    return 'The WhatsApp number in this ad is not connected to its Facebook Page. Connect that number to the Page in Meta Business Suite (Settings > WhatsApp accounts), then press Build again or Approve.';
+  }
+  if (/Missing Page permission|Advertiser role|required_permission.*Ads/i.test(text)) {
+    return 'This Facebook Page has not given MarketingKart Advertiser access, so Meta will not build ads for it. The customer must re-link the Page in the app (or a Page admin must accept the access request), then press Build again or Approve.';
+  }
+  return text;
+}
 const retryableIssue = error => fundingIssue(error.message) || error.response?.data?.error?.is_transient || /timeout|ECONNRESET|ETIMEDOUT|temporar/i.test(error.message || '');
 const shiftedSchedule = (payload, now = Date.now()) => {
   const start = Number(payload.startDate), end = Number(payload.endDate);
@@ -143,6 +155,17 @@ async function retryCampaign(id) {
     { $set: { deliveryJobState: 'QUEUED', nextDeliveryAttemptAt: new Date(), status: 'PREPARING', deliveryAttempts: 0 } }, { new: true },
   );
   if (!result) throw new Error('Only an approved delivery failure can be retried');
+  return result;
+}
+
+// After the customer or owner fixes what Meta objected to, build the paused copy again without
+// approving anything.
+async function retryPrebuild(id) {
+  const result = await Campaign.findOneAndUpdate(
+    { _id: id, approvalStatus: 'PENDING', paymentStatus: 'APPROVED', refundedAt: null, metaPrebuildState: { $ne: 'RUNNING' }, mainAdId: { $in: [null, ''] } },
+    { $set: { metaPrebuildState: 'QUEUED', nextMetaPrebuildAt: new Date(), metaPrebuildAttempts: 0 } }, { new: true },
+  );
+  if (!result) throw new Error('Only a waiting request that is not on Meta yet can be built again');
   return result;
 }
 
@@ -303,7 +326,7 @@ async function workerTick(deps = {}) {
     try { await deliverCampaign(campaign, deps); }
     catch (error) {
       const detail = error.response?.data?.error;
-      const message = detail?.error_user_msg || detail?.message || error.message;
+      const message = explainMetaRefusal(detail?.error_user_msg || detail?.message || error.message);
       // Waiting for funds may take days; any other retryable error gets MAX_DELIVERY_ATTEMPTS tries.
       const attempts = (campaign.deliveryAttempts || 0) + 1;
       const retry = retryableIssue({ ...error, message }) && (fundingIssue(message) || attempts < MAX_DELIVERY_ATTEMPTS);
@@ -325,4 +348,4 @@ function startAdApprovalWorker() {
   timer.unref?.();
   workerTick();
 }
-module.exports = { approveCampaign, rejectCampaign, refundFailedDelivery, retryCampaign, deliverCampaign, prebuildCampaign, deleteMetaCampaign, workerTick, startAdApprovalWorker, shiftedSchedule, fundingIssue };
+module.exports = { approveCampaign, rejectCampaign, refundFailedDelivery, retryCampaign, deliverCampaign, prebuildCampaign, retryPrebuild, explainMetaRefusal, deleteMetaCampaign, workerTick, startAdApprovalWorker, shiftedSchedule, fundingIssue };

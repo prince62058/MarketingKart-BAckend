@@ -1168,7 +1168,7 @@ async function addCreativeImg(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { id: null, hashKey: null, error: error.message };
+    return { id: null, hashKey: null, error: formatMetaAxiosError(error) };
   } finally {
     if (filePath && fs.existsSync(filePath)) {
       fs.unlinkSync(filePath);
@@ -1470,7 +1470,7 @@ async function addCreativeMultiImg(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { id: null, hashKey: null, error: error.message };
+    return { id: null, hashKey: null, error: formatMetaAxiosError(error) };
   } finally {
     // if (filePath && fs.existsSync(filePath)) {
     //   fs.unlinkSync(filePath);
@@ -1681,7 +1681,7 @@ async function addCreativeVideo(
       error,
       internalCampaignId: internalCampaign,
     });
-    return { id: null, videoId: null, error: error.message };
+    return { id: null, videoId: null, error: formatMetaAxiosError(error) };
   } finally {
     for (const temp of tempFiles) {
       try {
