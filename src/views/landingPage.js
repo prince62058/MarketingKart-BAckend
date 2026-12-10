@@ -719,7 +719,6 @@ function getLandingHtml() {
       </div>
       <div class="footer-links">
         <a href="/?format=json" class="footer-link">JSON Status</a>
-        <a href="https://github.com/prince62058/MarketingKart-BAckend" target="_blank" class="footer-link">GitHub Repository</a>
       </div>
     </div>
   </footer>

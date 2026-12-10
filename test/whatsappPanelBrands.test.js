@@ -18,11 +18,11 @@ after(async () => {
 
 test("a new account starts from the businesses it already runs", { skip }, async () => {
   const owner = await fixtures.makeUser();
-  const biz = await fixtures.makeBusiness(owner, { businessName: "Prince Tech" });
+  const biz = await fixtures.makeBusiness(owner, { businessName: "Sunrise Tech" });
   await fixtures.makeBusiness(owner, { businessName: "Old Shop", disable: true });
   const res = await h.call("GET", "/api/whatsapp/panel/brands", { token: fixtures.tokenFor(owner) });
   assert.equal(res.status, 200, res.text);
-  assert.deepEqual(res.body.data.brands.map((b) => b.name), ["Prince Tech"]);
+  assert.deepEqual(res.body.data.brands.map((b) => b.name), ["Sunrise Tech"]);
   assert.equal(res.body.data.brands[0].id, String(biz._id));
   assert.equal(res.body.data.currentId, String(biz._id));
 });

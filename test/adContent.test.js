@@ -163,7 +163,7 @@ test("a photo is attached for the model, and a non-https link is ignored", async
   const local = require("../src/services/adContentService");
   const reply = { campaignName: "Thali Leads", headline: "Fresh thali today", primaryText: "Ghar jaisa thali. Fill the form.", caption: "Order a thali" };
   const provider = fakeProvider(reply);
-  const business = { name: "Prince Kitchen", category: "Food" };
+  const business = { name: "Sunrise Kitchen", category: "Food" };
   const withPhoto = await local.generate(
     { userId: "photo-ad-user", business, adType: "lead_ads", language: "english", imageUrl: "https://cdn.example.com/thali.jpg" },
     { api: provider },
@@ -173,7 +173,7 @@ test("a photo is attached for the model, and a non-https link is ignored", async
   const user = sent.messages[1].content;
   const system = sent.messages[0].content;
   assert.equal(user[0].type, "text");
-  assert.match(user[0].text, /Prince Kitchen/);
+  assert.match(user[0].text, /Sunrise Kitchen/);
   assert.doesNotMatch(user[0].text, /Food/, "the saved category must not override the photo");
   assert.match(system, /follow the photo/);
   assert.equal(sent.temperature, 0.4);
