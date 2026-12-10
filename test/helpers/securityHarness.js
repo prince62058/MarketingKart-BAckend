@@ -39,6 +39,39 @@ function stubSideEffects() {
   fake(path.join(root, "src/utils/spacesClient"), {
     uploadBuffer: async (buffer, { folder, publicId }) => ({ secure_url: `https://cdn.test/${folder}/${publicId}`, public_id: publicId, bytes: buffer.length }),
     deleteByUrl: async () => {},
+    // Multipart uploads kept in memory, so tests can check what a finished file holds.
+    ...(() => {
+      const uploads = new Map();
+      const stored = new Map();
+      globalThis.__fakeSpaces = { uploads, stored };
+      return {
+        startMultipart: async ({ folder, publicId }) => {
+          const key = `MarketingKart/${String(folder).replace(/^MARKETINGKART\//, "")}/${publicId}`;
+          const uploadId = `up-${uploads.size + 1}-${Date.now()}`;
+          uploads.set(uploadId, { key, parts: new Map() });
+          return { uploadId, key };
+        },
+        uploadPart: async ({ key, uploadId, partNumber, body }) => {
+          const u = uploads.get(uploadId);
+          if (!u || u.key !== key) throw Object.assign(new Error("no upload"), { code: "NoSuchUpload" });
+          u.parts.set(partNumber, Buffer.from(body));
+          return `"etag-${partNumber}"`;
+        },
+        completeMultipart: async ({ key, uploadId, parts }) => {
+          const u = uploads.get(uploadId);
+          if (!u || u.key !== key) throw Object.assign(new Error("no upload"), { code: "NoSuchUpload" });
+          if (parts.some((p) => !u.parts.has(p.partNumber) || p.etag !== `"etag-${p.partNumber}"`)) {
+            throw Object.assign(new Error("bad part"), { code: "InvalidPart" });
+          }
+          stored.set(key, Buffer.concat(parts.map((p) => u.parts.get(p.partNumber))));
+          uploads.delete(uploadId);
+          return `https://cdn.test/${key}`;
+        },
+        abortMultipart: async ({ uploadId }) => {
+          uploads.delete(uploadId);
+        },
+      };
+    })(),
   });
   // No Redis, ever: the WhatsApp queue is the only thing that opens a connection.
   const inertRedis = { on() {}, duplicate() { return this; }, disconnect() {}, quit() {} };

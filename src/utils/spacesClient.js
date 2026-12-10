@@ -86,6 +86,45 @@ function uploadBuffer(buffer, { folder, publicId, mimetype } = {}) {
     }));
 }
 
+// Multipart upload: a file of any size goes up in parts, so neither the API nor a proxy in front
+// of it ever holds more than one part. S3 needs parts of at least 5 MB (except the last) and at
+// most 10,000 of them.
+function startMultipart({ folder, publicId, mimetype } = {}) {
+  const Key = objectKey(folder, publicId, mimetype);
+  return spaces()
+    .createMultipartUpload({
+      Bucket: process.env.DO_SPACES_BUCKET,
+      Key,
+      ACL: "public-read",
+      ContentType: mimetype || "application/octet-stream",
+    })
+    .promise()
+    .then((r) => ({ uploadId: r.UploadId, key: Key }));
+}
+
+function uploadPart({ key, uploadId, partNumber, body }) {
+  return spaces()
+    .uploadPart({ Bucket: process.env.DO_SPACES_BUCKET, Key: key, UploadId: uploadId, PartNumber: partNumber, Body: body })
+    .promise()
+    .then((r) => r.ETag);
+}
+
+function completeMultipart({ key, uploadId, parts }) {
+  return spaces()
+    .completeMultipartUpload({
+      Bucket: process.env.DO_SPACES_BUCKET,
+      Key: key,
+      UploadId: uploadId,
+      MultipartUpload: { Parts: parts.map((p) => ({ PartNumber: p.partNumber, ETag: p.etag })) },
+    })
+    .promise()
+    .then(() => publicUrl(key));
+}
+
+function abortMultipart({ key, uploadId }) {
+  return spaces().abortMultipartUpload({ Bucket: process.env.DO_SPACES_BUCKET, Key: key, UploadId: uploadId }).promise();
+}
+
 async function deleteByUrl(url) {
   const Key = keyFromUrl(url);
   if (!Key) return;
@@ -102,4 +141,15 @@ function resourceTypeFor(mimetype = "") {
   return "raw";
 }
 
-module.exports = { uploadBuffer, deleteByUrl, resourceTypeFor, publicUrl, objectKey, keyFromUrl };
+module.exports = {
+  uploadBuffer,
+  deleteByUrl,
+  resourceTypeFor,
+  publicUrl,
+  objectKey,
+  keyFromUrl,
+  startMultipart,
+  uploadPart,
+  completeMultipart,
+  abortMultipart,
+};

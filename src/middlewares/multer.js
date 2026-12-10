@@ -200,7 +200,9 @@ const uploadReelMedia = multer({
       cb(error, false);
     }
   },
-  limits: { fileSize: 100 * 1024 * 1024 }, // 100 MB: sample reels for the UGC and AI packages
+  // 100 MB in one request. Bigger reels (no size limit) go through /reel-samples/:kind/:slot/uploads,
+  // which takes the file in parts so the server never holds it whole.
+  limits: { fileSize: 100 * 1024 * 1024 },
 });
 
 exports.uploadReelMedia = uploadReelMedia;
