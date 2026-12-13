@@ -93,6 +93,9 @@ exports.createOrder = async (req, res) => {
       // Ties the order to the buyer and to the WhatsApp wallet, so nobody can spend it elsewhere.
       notes: { userId: String(req.user._id), purpose: "whatsapp_wallet" },
     });
+    // Payment opened: if it is not finished, the company number reminds them later.
+    const nudges = require("../services/whatsappNudgeService");
+    nudges.later(nudges.checkoutStarted)(req.user, "whatsapp", { orderId: order.id });
     // The key id is public. Sending it with the order means the panel always opens checkout
     // with the same Razorpay account that created the order (live or test, as the server is set).
     return res.status(201).json({ success: true, order, key: process.env.RAZORPAY_KEY_ID });

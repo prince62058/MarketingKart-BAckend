@@ -52,6 +52,11 @@
         notes: { userId: String(req.user._id) },
       });
 
+      // Payment opened: if it is not finished, the company number reminds them later.
+      const nudges = require("../services/whatsappNudgeService");
+      const product = require("../services/whatsappWelcomeService").productFrom(req.body.product || req.body.purpose, "meta_ads");
+      nudges.later(nudges.checkoutStarted)(req.user, product, { orderId: order.id });
+
       // The app opens checkout with this key, so it always matches the account that made the order.
       res.status(201).json({ 
         success: true, 

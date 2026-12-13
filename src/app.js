@@ -215,6 +215,8 @@ app.use("/api", teamMemberRoute);
 app.use("/api", subscriptionRoute);
 app.use("/api", require("./modules/aiVideo/aiVideo.routes"));
 app.use("/api", require("./modules/aiVideo/aiVideo.admin.routes"));
+// Company WhatsApp welcome + follow-ups (admin page "WhatsApp Follow-ups").
+app.use("/api", require("./routes/whatsappNudgeAdminRoute"));
 app.use("/api/staff", staffRoute);
 
 // Super-admin controls: suspended customers and switched-off features are refused here,

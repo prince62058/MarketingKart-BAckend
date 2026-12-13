@@ -252,6 +252,16 @@ exports.createGoogleAdsInquiry = async (req, res) => {
 
     await newInquiry.save();
 
+    // The company number thanks them on WhatsApp and follows up a day later.
+    const nudges = require("../services/whatsappNudgeService");
+    nudges.later(nudges.googleAdsEnquiry)({
+      phone: newInquiry.phone,
+      name: newInquiry.contactPerson,
+      userId: req.user?._id || null,
+      inquiryId: newInquiry._id,
+      user: req.user || null,
+    });
+
     // Trigger emails asynchronously (does not block response)
     sendInquiryEmails(newInquiry).catch((err) => {
       console.error("Background email sending error:", err);

@@ -580,6 +580,9 @@ exports.postWhatsAppWebhook = async (req, res) => {
             textBody = `[${msg.type.toUpperCase()}]`;
           }
 
+          // "Stop Offers" (or STOP) sent to the company number turns off its follow-up offers.
+          require("../services/whatsappNudgeService").onInbound({ phoneNumberId, from: customerPhone, text: textBody }).catch(() => {});
+
           // --- Smart Routing: Attribute reply to the correct business owner ---
           let businessId = null;
           let businessIds = []; // Track all businesses of the user for real-time notification

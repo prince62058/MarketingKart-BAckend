@@ -46,6 +46,9 @@ async function claimPayment({ paymentId, orderId, userId, purpose }, session) {
     if (error?.code === 11000) throw fail("This Razorpay payment has already been used");
     throw error;
   }
+  // Plan the company's cross-sell WhatsApps. They check at send time that this claim was kept.
+  const nudges = require("../services/whatsappNudgeService");
+  nudges.later(nudges.purchased)({ userId, purpose, orderId: String(orderId) });
 }
 
 module.exports = { Claim, claimPayment, assertOrderOwner, ensureCollection };

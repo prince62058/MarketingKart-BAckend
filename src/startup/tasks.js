@@ -84,6 +84,13 @@ async function initializeBackgroundTasks() {
             console.error("❌ Failed to start drip & reminder scheduler:", error.message);
         }
 
+        // Company WhatsApp follow-ups (payment left unfinished, no purchase yet, cross-sell), every minute
+        try {
+            require("../services/whatsappNudgeService").startNudgeSender();
+        } catch (error) {
+            console.error("❌ Failed to start WhatsApp follow-ups:", error.message);
+        }
+
         // Razorpay payments the app never reported (closed mid-checkout): report or credit them.
         try {
             require("../services/paymentReconcile").startPaymentReconcile();

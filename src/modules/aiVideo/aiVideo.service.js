@@ -885,6 +885,9 @@ async function createOrder(userId, businessId, input = {}) {
       throw httpError(503, payments.UNAVAILABLE);
     }
     razorpayOrderId = created.id;
+    // Payment opened: if it is not finished, the company number reminds them later.
+    const nudges = require("../../services/whatsappNudgeService");
+    nudges.later(nudges.checkoutStartedById)(userId, "ai_video", { orderId: created.id });
   }
 
   const order = {

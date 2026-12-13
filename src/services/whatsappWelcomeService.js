@@ -1,11 +1,12 @@
 // Welcome WhatsApp: when someone signs in to a MarketingKart product, the company's own
 // WhatsApp number sends them that product's approved image template — once per number per product.
 //
-// Config (all optional; nothing is sent until the sender is set):
+// Config (nothing is sent until the sender is set). The admin page "WhatsApp Follow-ups" sets the
+// sender number, the Call button number and an on/off switch; these env vars are the fallback:
 //   WELCOME_WHATSAPP_PHONE_NUMBER_ID  phone number id of the company number (connected in the panel)
 //   WELCOME_CALL_NUMBER               number for the "Call" button, e.g. +919111155016 (else a quick reply)
 //   PUBLIC_API_URL                    where /images is served (default https://api.marketingkart.in)
-const Account = require("../models/whatsappAccountModel");
+const companySender = require("./companyWhatsappSender");
 const Welcome = require("../models/whatsappWelcomeModel");
 const cloud = require("./whatsappCloudApiService");
 
@@ -39,7 +40,7 @@ const PRODUCTS = {
       "✅ Chatbots and a 24×7 AI agent\n" +
       "✅ One shared inbox for your whole team\n\n" +
       "Connect your number and send your first campaign today.",
-    url: { text: "Open WhatsApp Panel", url: "https://wa.marketingkart.in" },
+    url: { text: "Open WhatsApp Panel", url: "https://whatsapp.marketingkart.in" },
     call: "Talk to an Expert",
   },
   ai_video: {
@@ -69,9 +70,9 @@ function callNumber() {
 }
 
 /** The Meta components to create a product's template (header sample is filled at upload). */
-function templateComponents(product, { headerSample } = {}) {
+function templateComponents(product, { headerSample, callNumber: givenCallNumber } = {}) {
   const p = PRODUCTS[product];
-  const phone = callNumber();
+  const phone = givenCallNumber === undefined ? callNumber() : givenCallNumber;
   const second = phone
     ? { type: "PHONE_NUMBER", text: p.call, phone_number: phone }
     : { type: "QUICK_REPLY", text: "Talk to an Expert" };
@@ -101,13 +102,8 @@ function phoneOf(user) {
   return null;
 }
 
-async function senderCredentials() {
-  const phoneNumberId = String(process.env.WELCOME_WHATSAPP_PHONE_NUMBER_ID || "").trim();
-  if (!phoneNumberId) return null;
-  const account = await Account.findOne({ phoneNumberId, status: "CONNECTED" });
-  if (!account?.accessToken) return null;
-  return { accessToken: account.accessToken, phoneNumberId, wabaId: account.wabaId };
-}
+// The admin-chosen company number, else WELCOME_WHATSAPP_PHONE_NUMBER_ID.
+const senderCredentials = () => companySender.senderCredentials();
 
 /**
  * Sends the welcome for `product` to this user, once per number. Never throws.
@@ -119,6 +115,8 @@ async function sendWelcome(user, product) {
     if (!user || ["ADMIN", "SUBADMIN", "SUBUSER"].includes(String(user.userType || "").toUpperCase())) return { skipped: "not a customer" };
     const phone = phoneOf(user);
     if (!phone) return { skipped: "no phone" };
+    const settings = await companySender.getSettings().catch(() => null);
+    if (settings && settings.welcomeEnabled === false) return { skipped: "welcome is off" };
     const credentials = await senderCredentials();
     if (!credentials) return { skipped: "no sender configured" };
 
@@ -154,12 +152,18 @@ async function sendWelcome(user, product) {
   }
 }
 
-/** Fire-and-forget from a request handler: the login answer never waits for WhatsApp. */
+/**
+ * Fire-and-forget from a request handler: the login answer never waits for WhatsApp.
+ * The first sign-in to a product also plans its follow-ups (day 1 and day 3 if nothing is bought).
+ */
 function triggerWelcome(user, product) {
   if (!user || !PRODUCTS[product]) return;
   setImmediate(() => {
     sendWelcome(user, product).then((r) => {
       if (r?.failed) console.warn(`[welcome whatsapp] ${product} not sent: ${r.failed}`);
+      if (r?.sent || r?.skipped === "no sender configured" || r?.skipped === "welcome is off") {
+        require("./whatsappNudgeService").signedUp(user, product).catch(() => {});
+      }
     });
   });
 }
