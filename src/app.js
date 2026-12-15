@@ -215,6 +215,8 @@ app.use("/api", teamMemberRoute);
 app.use("/api", subscriptionRoute);
 app.use("/api", require("./modules/aiVideo/aiVideo.routes"));
 app.use("/api", require("./modules/aiVideo/aiVideo.admin.routes"));
+// Public landing page content and its admin editor ("Landing Page").
+app.use("/api", require("./routes/landingPageRoute"));
 // Company WhatsApp welcome + follow-ups (admin page "WhatsApp Follow-ups").
 app.use("/api", require("./routes/whatsappNudgeAdminRoute"));
 app.use("/api/staff", staffRoute);
