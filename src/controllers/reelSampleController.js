@@ -2,10 +2,11 @@ const path = require("path");
 const reelSampleModel = require("../models/reelSampleModel");
 const { deleteFileFromObjectStorage } = require("../middlewares/multer");
 const spacesClient = require("../utils/spacesClient");
+const { queuePhoneCopy } = require("../services/reelPhoneCopyService");
 
 const SLOTS = [1, 2, 3];
 const KINDS = ["ugc", "ai"];
-const MEDIA = ["video", "thumbnail"];
+const MEDIA = ["video", "thumbnail", "phoneVideo"];
 
 let indexesReady = false;
 async function ensureIndexes() {
@@ -23,7 +24,8 @@ const present = (kind, slot, row) => ({
   kind,
   slot,
   title: (row && row.title) || `Sample ${slot}`,
-  video: (row && row.video) || "",
+  // The original until its phone copy is ready.
+  video: (row && (row.phoneVideo || row.video)) || "",
   thumbnail: (row && row.thumbnail) || "",
 });
 
@@ -59,7 +61,7 @@ exports.listReelSamples = async (req, res) => {
 // Saves a new reel, cover and/or title on one sample and removes the media it replaced.
 async function storeSample(kind, slot, { video, thumbnail, title }) {
   const update = {};
-  if (video) update.video = video;
+  if (video) Object.assign(update, { video, phoneVideo: "", phoneTries: 0 });
   if (thumbnail) update.thumbnail = thumbnail;
   if (title) update.title = title;
   const previous = video || thumbnail ? await reelSampleModel.findOne({ kind, slot }).lean() : null;
@@ -73,6 +75,7 @@ async function storeSample(kind, slot, { video, thumbnail, title }) {
     { new: true, upsert: true }
   );
   dropReplacedMedia(previous, saved);
+  if (video) queuePhoneCopy(kind, slot);
   return saved;
 }
 
@@ -250,7 +253,7 @@ exports.clearReelSample = async (req, res) => {
 
   const previous = await reelSampleModel.findOne({ kind, slot }).lean();
   const saved = previous
-    ? await reelSampleModel.findOneAndUpdate({ kind, slot }, { $set: { video: "", thumbnail: "" } }, { new: true })
+    ? await reelSampleModel.findOneAndUpdate({ kind, slot }, { $set: { video: "", thumbnail: "", phoneVideo: "", phoneTries: 0 } }, { new: true })
     : null;
   dropReplacedMedia(previous, saved);
 

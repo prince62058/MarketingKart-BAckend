@@ -98,6 +98,11 @@ async function initializeBackgroundTasks() {
             console.error("❌ Failed to start payment reconcile:", error.message);
         }
 
+        // Sample reels still waiting for the small copy that phones can stream.
+        require("../services/reelPhoneCopyService")
+            .queueMissingPhoneCopies()
+            .catch((error) => console.error("❌ Failed to queue reel phone copies:", error.message));
+
         console.log("✅ Background tasks initialized successfully.");
     } catch (error) {
         console.error("❌ Failed to initialize background tasks:", error);

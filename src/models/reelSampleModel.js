@@ -7,6 +7,9 @@ const reelSampleSchema = new mongoose.Schema(
     title: { type: String, default: "", trim: true },
     video: { type: String, default: "", trim: true },
     thumbnail: { type: String, default: "", trim: true },
+    // A small copy of `video` that any phone can stream; see services/reelPhoneCopyService.js.
+    phoneVideo: { type: String, default: "", trim: true },
+    phoneTries: { type: Number, default: 0 },
   },
   { timestamps: true }
 );

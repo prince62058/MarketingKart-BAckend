@@ -38,12 +38,12 @@ function stubSideEffects() {
   fake(path.join(root, "src/utils/logger"), quiet);
   fake(path.join(root, "src/utils/spacesClient"), {
     uploadBuffer: async (buffer, { folder, publicId }) => ({ secure_url: `https://cdn.test/${folder}/${publicId}`, public_id: publicId, bytes: buffer.length }),
-    deleteByUrl: async () => {},
+    deleteByUrl: async (url) => { globalThis.__fakeSpaces.deleted.push(url); },
     // Multipart uploads kept in memory, so tests can check what a finished file holds.
     ...(() => {
       const uploads = new Map();
       const stored = new Map();
-      globalThis.__fakeSpaces = { uploads, stored };
+      globalThis.__fakeSpaces = { uploads, stored, deleted: [] };
       return {
         startMultipart: async ({ folder, publicId }) => {
           const key = `MarketingKart/${String(folder).replace(/^MARKETINGKART\//, "")}/${publicId}`;
@@ -69,6 +69,11 @@ function stubSideEffects() {
         },
         abortMultipart: async ({ uploadId }) => {
           uploads.delete(uploadId);
+        },
+        downloadToFile: async (url, file) => {
+          const bytes = stored.get(url.replace("https://cdn.test/", ""));
+          if (!bytes) throw new Error("not in fake storage");
+          await fs.promises.writeFile(file, bytes);
         },
       };
     })(),

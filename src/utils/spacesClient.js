@@ -1,5 +1,7 @@
 const AWS = require("aws-sdk");
+const fs = require("fs");
 const path = require("path");
+const { pipeline } = require("stream/promises");
 
 function spaces() {
   const endpoint = process.env.DO_SPACES_ENDPOINT;
@@ -125,6 +127,16 @@ function abortMultipart({ key, uploadId }) {
   return spaces().abortMultipartUpload({ Bucket: process.env.DO_SPACES_BUCKET, Key: key, UploadId: uploadId }).promise();
 }
 
+// Streams a stored file to disk, so its size never sits in memory.
+async function downloadToFile(url, file) {
+  const Key = keyFromUrl(url);
+  if (!Key) throw new Error("This file is not in our storage");
+  await pipeline(
+    spaces().getObject({ Bucket: process.env.DO_SPACES_BUCKET, Key }).createReadStream(),
+    fs.createWriteStream(file)
+  );
+}
+
 async function deleteByUrl(url) {
   const Key = keyFromUrl(url);
   if (!Key) return;
@@ -143,6 +155,7 @@ function resourceTypeFor(mimetype = "") {
 
 module.exports = {
   uploadBuffer,
+  downloadToFile,
   deleteByUrl,
   resourceTypeFor,
   publicUrl,
