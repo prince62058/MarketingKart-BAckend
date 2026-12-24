@@ -80,6 +80,11 @@ function buildFilter(userId, { search, group, source, status, from, to } = {}) {
   return filter;
 }
 
+// The app and panel treat every custom value as text, but the AI chatbot stores its lead score as a
+// number so leads can be sorted. Sending that number as it is crashed the app's contact screen.
+const customAsText = (custom) =>
+  Object.fromEntries(Object.entries(custom || {}).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, String(v)]));
+
 function present(contact) {
   const obj = contact.toObject ? contact.toObject() : contact;
   return {
@@ -89,7 +94,7 @@ function present(contact) {
     groups: (obj.groups || []).map(String),
     source: obj.source || "Direct",
     subscribed: obj.subscribed !== false,
-    custom: obj.custom || {},
+    custom: customAsText(obj.custom),
     createdAt: obj.createdAt,
     updatedAt: obj.updatedAt,
   };

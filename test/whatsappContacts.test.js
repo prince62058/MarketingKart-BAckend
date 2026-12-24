@@ -98,6 +98,18 @@ test("a customer adds, edits, filters and deletes their own contacts", { skip },
   assert.equal(gone.status, 404);
 });
 
+test("a lead score the AI chatbot saved as a number reaches the app as text", { skip }, async () => {
+  const fixtures = require("./helpers/securityFixtures");
+  const Contact = require("../src/models/whatsappContactModel");
+  const owner = await fixtures.makeUser({ name: "Shop" });
+  await Contact.create({ userId: owner._id, name: "Neha", phone: "919811100099", custom: { ai_score: 100, ai_city: "Jaipur" } });
+  const list = await h.call("GET", "/api/whatsapp/contacts", { token: fixtures.tokenFor(owner) });
+  assert.equal(list.status, 200, list.text);
+  assert.deepEqual((list.body.data.contacts || list.body.data)[0].custom, { ai_score: "100", ai_city: "Jaipur" });
+  // Still a number in the database, so leads sort by score.
+  assert.strictEqual((await Contact.findOne({ userId: owner._id }).lean()).custom.ai_score, 100);
+});
+
 test("import skips saved numbers and repeats, counts invalid rows, and adds to the group", { skip }, async () => {
   const group = await h.call("POST", "/api/whatsapp/contact-groups", { token: alice, body: { name: "Leads" } });
   const groupId = group.body.data._id;
